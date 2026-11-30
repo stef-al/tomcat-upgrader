@@ -1,0 +1,523 @@
+package io.github.tomcatupgrader.install;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+import io.github.tomcatupgrader.apps.LibMigrator;
+import io.github.tomcatupgrader.apps.WebappMigrator;
+import io.github.tomcatupgrader.config.ConfMigrator;
+import io.github.tomcatupgrader.core.Finding;
+import io.github.tomcatupgrader.core.Finding.Severity;
+import io.github.tomcatupgrader.core.MigrationContext;
+import io.github.tomcatupgrader.core.Options;
+import io.github.tomcatupgrader.core.Report;
+import io.github.tomcatupgrader.core.Since;
+import io.github.tomcatupgrader.core.TomcatVersion;
+import io.github.tomcatupgrader.discovery.InstallationDetector;
+import io.github.tomcatupgrader.discovery.JavaRuntime;
+import io.github.tomcatupgrader.discovery.TomcatInstallation;
+import io.github.tomcatupgrader.discovery.TomcatInstallation.Layout;
+import io.github.tomcatupgrader.jvm.JvmOptionMigrator;
+import io.github.tomcatupgrader.rules.Rules;
+import io.github.tomcatupgrader.scripts.EnvScriptMigrator;
+import io.github.tomcatupgrader.scripts.ServiceMigrator;
+import io.github.tomcatupgrader.stock.Distribution;
+import io.github.tomcatupgrader.util.FileUtil;
+import io.github.tomcatupgrader.util.Log;
+import io.github.tomcatupgrader.verify.SmokeTester;
+
+/** Upgrades an installed Tomcat instance: the {@code analyze} and {@code migrate} commands. */
+public final class InstallUpgrader {
+
+    private final Options o;
+    private final Report report;
+    private final MigrationContext ctx;
+
+    /** Where things go and where they will finally live. */
+    private Path outRoot;
+    private Path outConf;
+    private Path stockHome;
+    private Path finalHome;
+    private Path finalBase;
+    private String newPackage;
+    private final Map<String, String> pathMap = new LinkedHashMap<>();
+
+    public InstallUpgrader(Options o, Report report) {
+        this.o = o;
+        this.report = report;
+        this.ctx = new MigrationContext(o, report);
+    }
+
+    public MigrationContext context() {
+        return ctx;
+    }
+
+    public void run() throws IOException {
+        TomcatInstallation src = InstallationDetector.detect(o.sourceHome, o.sourceBase, o.sourceVersion, o.layout);
+        ctx.source = src;
+        ctx.sourceVersion = src.version;
+        Log.step("Source: Tomcat %s (%s layout), CATALINA_HOME=%s%s", src.version, src.layout, src.home,
+                src.separateBase() ? ", CATALINA_BASE=" + src.base : "");
+        report.meta("Source version", src.version + " (from " + src.versionSource + ")");
+        report.meta("Source layout", src.layout);
+        report.meta("Source CATALINA_HOME", src.home);
+        report.meta("Source CATALINA_BASE", src.base);
+
+        Distribution dist = new Distribution(o.cacheDir, o.mirror, o.offline, o.allowUnverified);
+        resolveTarget(dist);
+        resolveJava();
+        planOutput();
+        report.meta("Target version", ctx.targetVersion + " (" + ctx.targetVersion.eeLevel() + ", Servlet "
+                + ctx.targetVersion.servletSpec() + ")");
+        report.meta("Output", o.dryRun ? "(analysis only, nothing written)" : outRoot);
+        generalFindings();
+
+        if (!o.dryRun) {
+            prepareTargetHome(dist);
+        } else if (o.targetHome != null) {
+            stockHome = o.targetHome;
+        }
+        if (stockHome != null) {
+            ctx.targetHome = stockHome;
+        }
+
+        Log.step("Migrating scripts and JVM options");
+        ConfMigrator.loadProperties(ctx, src.conf);
+        collectSystemProperties();
+        scripts();
+        Log.step("Migrating configuration (%s)", src.conf);
+        new ConfMigrator(ctx, pathMap).migrate(src.conf, stockHome == null ? null : stockHome.resolve("conf"),
+                outConf);
+        report.step("Configuration migrated to " + outConf);
+
+        Log.step("Migrating libraries");
+        LibMigrator libs = new LibMigrator(ctx);
+        libs.migrate(src.lib(), ctx.outBase.resolve("lib"), "lib");
+        if (src.separateBase()) {
+            libs.migrate(src.homeLib(), ctx.outHome.resolve("lib"), "CATALINA_HOME/lib");
+        }
+        Path cp = src.conf.resolve("catalina.properties");
+        if (Files.isRegularFile(cp)) {
+            libs.checkExternalLoaderPaths(FileUtil.read(cp), src.base, src.home);
+        }
+
+        Log.step("Migrating web applications");
+        new WebappMigrator(ctx, src.base, src.conf, ctx.outBase, outConf).migrateAll(
+                FileUtil.read(src.conf.resolve("server.xml")), stockHome);
+
+        if (!o.dryRun) {
+            for (String d : new String[] {"logs", "temp", "work"}) {
+                if (src.layout == Layout.TARBALL || src.layout == Layout.WINDOWS || src.layout == Layout.DOCKER) {
+                    Files.createDirectories(ctx.outBase.resolve(d));
+                }
+            }
+            if (src.layout == Layout.DEBIAN || src.layout == Layout.RPM) {
+                writeApplyScript();
+            }
+        }
+        if (o.verify && !o.dryRun) {
+            Log.step("Verifying the migrated instance");
+            new SmokeTester(ctx).run(ctx.outHome, ctx.outBase, outConf);
+        }
+        nextSteps();
+    }
+
+    // ------------------------------------------------------------------ target and Java
+
+    private void resolveTarget(Distribution dist) {
+        TomcatVersion tv = null;
+        if (o.targetHome != null) {
+            tv = Distribution.versionOf(o.targetHome);
+            if (tv == null) {
+                throw new IllegalArgumentException("--target-home " + o.targetHome + " is not a Tomcat installation");
+            }
+        } else if (o.targetDist != null) {
+            Matcher m = Pattern.compile("(\\d+\\.\\d+\\.\\d+(?:-M\\d+)?)").matcher(o.targetDist.getFileName().toString());
+            if (m.find()) {
+                tv = TomcatVersion.parse(m.group(1));
+            }
+        }
+        if (o.targetVersion != null) {
+            TomcatVersion requested = dist.resolveVersion(o.targetVersion);
+            if (tv != null && !tv.equals(requested) && o.targetVersion.split("\\.").length >= 3) {
+                throw new IllegalArgumentException("--target-version " + requested + " does not match the provided "
+                        + "distribution (" + tv + ")");
+            }
+            if (tv == null) {
+                tv = requested;
+            }
+        }
+        if (tv == null) {
+            tv = dist.resolveVersion("11.0");
+        }
+        if (tv.compareTo(ctx.sourceVersion) < 0) {
+            throw new IllegalArgumentException("Downgrades are not supported (" + ctx.sourceVersion + " -> " + tv + ")");
+        }
+        if (tv.line().equals("10.0")) {
+            throw new IllegalArgumentException("Tomcat 10.0 reached end of life in 2022; use 10.1 or 11.0");
+        }
+        if (tv.major() > 11) {
+            Log.warn("Tomcat %s is newer than the versions this tool was built for (up to 11.0); rules for %s are "
+                    + "not included", tv, tv.line());
+        }
+        ctx.targetVersion = tv;
+        Log.step("Target: Tomcat %s", tv);
+    }
+
+    private void resolveJava() {
+        int min = ctx.targetVersion.minimumJava();
+        JavaRuntime jr = null;
+        if (o.javaHome != null) {
+            jr = JavaRuntime.at(o.javaHome);
+            if (jr == null) {
+                throw new IllegalArgumentException("--java-home " + o.javaHome + " is not a Java installation");
+            }
+        } else {
+            JavaRuntime cur = JavaRuntime.current();
+            if (cur.feature() >= min) {
+                jr = cur;
+            }
+        }
+        ctx.targetJava = jr;
+        if (jr == null) {
+            ctx.add(Rules.JAVA_VERSION.finding(Severity.WARNING).message("No Java " + min + "+ runtime given; pass "
+                    + "--java-home so JVM options can be checked against the real runtime. Tomcat "
+                    + ctx.targetVersion.line() + " needs Java " + min + " or newer").build());
+            report.meta("Target Java", "unknown (needs " + min + "+)");
+        } else if (jr.feature() < min) {
+            ctx.add(Rules.JAVA_VERSION.finding(Severity.ERROR).message(jr + " is too old: Tomcat "
+                    + ctx.targetVersion.line() + " needs Java " + min + "+").build());
+            report.meta("Target Java", jr);
+        } else {
+            report.meta("Target Java", jr);
+        }
+    }
+
+    // ------------------------------------------------------------------ output layout
+
+    private void planOutput() throws IOException {
+        TomcatInstallation src = ctx.source;
+        if (o.output == null && !o.dryRun) {
+            throw new IllegalArgumentException("--output is required for migrate");
+        }
+        outRoot = o.output != null ? o.output.toAbsolutePath().normalize()
+                : Files.createTempDirectory("tomcat-upgrader-analysis-");
+        if (!o.dryRun && Files.isDirectory(outRoot) && !FileUtil.list(outRoot).isEmpty() && !o.force) {
+            throw new IOException("Output directory " + outRoot + " is not empty (use --force to overwrite)");
+        }
+        if (outRoot.startsWith(src.base.toAbsolutePath().normalize())
+                || outRoot.startsWith(src.home.toAbsolutePath().normalize())) {
+            throw new IllegalArgumentException("--output must not be inside the source installation");
+        }
+        String major = String.valueOf(ctx.targetVersion.major());
+        switch (src.layout) {
+            case DEBIAN: {
+                newPackage = "tomcat" + major;
+                String old = src.packageName != null ? src.packageName : "tomcat" + ctx.sourceVersion.major();
+                ctx.outBase = outRoot.resolve("var/lib/" + newPackage);
+                outConf = outRoot.resolve("etc/" + newPackage);
+                Path installed = Paths.get("/usr/share/" + newPackage);
+                ctx.outHome = Files.isRegularFile(installed.resolve("lib/catalina.jar")) ? installed
+                        : outRoot.resolve("usr/share/" + newPackage);
+                finalHome = Paths.get("/usr/share/" + newPackage);
+                finalBase = Paths.get("/var/lib/" + newPackage);
+                for (String p : new String[] {"/etc/", "/var/lib/", "/usr/share/", "/var/log/", "/var/cache/",
+                    "/etc/default/", "/usr/libexec/"}) {
+                    pathMap.put(p + old, p + newPackage);
+                }
+                pathMap.put("/usr/share/" + old + "-admin", "/usr/share/" + newPackage + "-admin");
+                break;
+            }
+            case RPM:
+                newPackage = "tomcat";
+                ctx.outBase = outRoot.resolve("var/lib/tomcat");
+                outConf = outRoot.resolve("etc/tomcat");
+                ctx.outHome = outRoot.resolve("usr/share/tomcat");
+                finalHome = src.home;
+                finalBase = src.base;
+                break;
+            default:
+                if (src.separateBase()) {
+                    ctx.outBase = outRoot;
+                    ctx.outHome = o.targetHome != null ? o.targetHome.toAbsolutePath().normalize()
+                            : outRoot.resolveSibling(outRoot.getFileName() + "-home");
+                } else {
+                    ctx.outHome = outRoot;
+                    ctx.outBase = outRoot;
+                }
+                outConf = ctx.outBase.resolve("conf");
+                finalHome = ctx.outHome;
+                finalBase = ctx.outBase;
+                pathMap.put(src.home.toString(), finalHome.toString());
+                if (src.separateBase()) {
+                    pathMap.put(src.base.toString(), finalBase.toString());
+                }
+        }
+        report.meta("New CATALINA_HOME", finalHome);
+        report.meta("New CATALINA_BASE", finalBase);
+    }
+
+    private void prepareTargetHome(Distribution dist) throws IOException {
+        TomcatInstallation src = ctx.source;
+        boolean windows = src.layout == Layout.WINDOWS;
+        if (src.layout == Layout.DEBIAN || src.layout == Layout.RPM) {
+            if (Files.isRegularFile(ctx.outHome.resolve("lib/catalina.jar"))) {
+                stockHome = ctx.outHome;
+            } else if (o.targetHome != null) {
+                stockHome = o.targetHome;
+            } else {
+                stockHome = Files.createTempDirectory("tomcat-stock-");
+                dist.install(ctx.targetVersion, o.targetDist, stockHome, false);
+            }
+            Files.createDirectories(outConf);
+            Files.createDirectories(ctx.outBase);
+            return;
+        }
+        Path home = ctx.outHome;
+        if (o.targetHome != null && home.equals(o.targetHome.toAbsolutePath().normalize())) {
+            stockHome = home;
+        } else {
+            if (o.targetHome != null) {
+                Log.info("Copying %s to %s", o.targetHome, home);
+                FileUtil.copyTree(o.targetHome, home);
+            } else {
+                dist.install(ctx.targetVersion, o.targetDist, home, windows);
+            }
+            stockHome = home;
+            report.step("Installed Tomcat " + ctx.targetVersion + " into " + home);
+        }
+        if (src.separateBase()) {
+            Files.createDirectories(ctx.outBase);
+        }
+    }
+
+    // ------------------------------------------------------------------ findings independent of files
+
+    private void generalFindings() {
+        if (ctx.toJakarta()) {
+            ctx.add(Rules.JAKARTA.finding(Severity.INFO).message("Tomcat " + ctx.targetVersion.line() + " implements "
+                    + ctx.targetVersion.eeLevel() + ": every javax.servlet/jsp/el/websocket based application and "
+                    + "server library must be converted to jakarta.*").build());
+        }
+        if (ctx.crossed(Rules.SECURITY_MANAGER.since())) {
+            ctx.add(Rules.SECURITY_MANAGER.finding(Severity.INFO).message("Tomcat 11 cannot run under a "
+                    + "SecurityManager (catalina.policy, -security and SECURITY_MANAGER=true are dropped)").build());
+        }
+        String[][] behaviour = {
+            {"10.0.0-M1", "conf/web.xml sets UTF-8 as default request and response encoding"},
+            {"10.0.0-M1", "log files are only created once something is written to them"},
+            {"10.1.0-M1", "Tomcat no longer adds an Expires header for CONFIDENTIAL transport-guarantee "
+                    + "(Cache-Control: private only)"},
+            {"10.1.0-M5", "after a committed response hits an error page the connection is closed immediately"},
+            {"10.1.0-M1", "requests using the 'identity' transfer encoding are rejected with 501"},
+            {"10.1.0-M2", "ServletContext.getResourcePaths() skips symbolic links unless allowLinking=true"},
+            {"10.1.0-M7", "HttpServlet.doHead() now calls doGet() (legacy behaviour: init-param "
+                    + "jakarta.servlet.http.legacyDoHead=true)"},
+            {"11.0.0-M3", "HEAD responses no longer include headers that are only known while generating content"},
+            {"11.0.0-M1", "quotes in quoted cookie values are part of the value (RFC 6265)"},
+            {"11.0.0-M1", "byte-to-character conversion errors now throw exceptions"},
+            {"11.0.0-M11", "invalid request parameters or exceeded parameter limits now throw exceptions from "
+                    + "getParameter()"},
+            {"11.0.0-M3", "the docs and examples web applications are limited to localhost by default"}};
+        for (String[] b : behaviour) {
+            if (ctx.crossed(Since.of(b[0]))) {
+                ctx.add(Rules.BEHAVIOUR.finding(Severity.INFO).message("Behaviour change (" + b[0].replaceAll("-M\\d+",
+                        "") + "): " + b[1]).build());
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ scripts and services
+
+    private void collectSystemProperties() throws IOException {
+        for (Path f : ctx.source.envFiles) {
+            for (String tok : JvmOptionMigrator.tokenize(FileUtil.read(f).replace('"', ' ').replace('\'', ' '))) {
+                if (tok.startsWith("-D") && tok.contains("=")) {
+                    String kv = tok.substring(2);
+                    ctx.properties.putIfAbsent(kv.substring(0, kv.indexOf('=')), kv.substring(kv.indexOf('=') + 1));
+                }
+            }
+        }
+    }
+
+    private void scripts() throws IOException {
+        TomcatInstallation src = ctx.source;
+        EnvScriptMigrator env = new EnvScriptMigrator(ctx, pathMap);
+        for (Path f : src.envFiles) {
+            String name = FileUtil.fileName(f);
+            Path dest;
+            if (f.startsWith(src.base) || f.startsWith(src.home)) {
+                dest = (f.startsWith(src.base) ? ctx.outBase : ctx.outHome).resolve("bin").resolve(name);
+            } else if (src.layout == Layout.DEBIAN && f.toString().startsWith("/etc/default/")) {
+                dest = outRoot.resolve("etc/default/" + newPackage);
+            } else {
+                dest = outRoot.resolve(f.toString().replaceFirst("^/", ""));
+            }
+            FileUtil.Text t = FileUtil.readText(f);
+            String label = f.toString();
+            String migrated = name.toLowerCase().endsWith(".bat") ? env.migrateBatch(t.content, label)
+                    : env.migrateShell(t.content, label);
+            if (!o.dryRun) {
+                FileUtil.write(dest, t, migrated);
+                if (name.endsWith(".sh")) {
+                    FileUtil.makeExecutable(dest);
+                }
+                report.fileWritten(dest.toString());
+            }
+        }
+        Map<String, String> repl = new LinkedHashMap<>(pathMap);
+        if (newPackage != null && src.packageName != null && !newPackage.equals(src.packageName)) {
+            repl.put(src.packageName, newPackage);
+        }
+        ServiceMigrator svc = new ServiceMigrator(ctx, repl);
+        for (Path unit : src.systemdUnits) {
+            boolean dropIn = unit.getParent().getFileName().toString().endsWith(".service.d");
+            if (src.layout == Layout.DEBIAN && !dropIn && unit.toString().startsWith("/lib/")
+                    || unit.toString().startsWith("/usr/lib/")) {
+                continue;
+            }
+            String migrated = svc.migrateSystemdUnit(FileUtil.read(unit), unit.toString());
+            String rel = unit.toString().replaceFirst("^/", "");
+            if (newPackage != null && src.packageName != null) {
+                rel = rel.replace(src.packageName, newPackage);
+            }
+            if (!o.dryRun) {
+                Path dest = outRoot.resolve(src.layout == Layout.TARBALL ? "systemd/" + FileUtil.fileName(unit) : rel);
+                FileUtil.write(dest, migrated);
+                report.fileWritten(dest.toString());
+            }
+        }
+        if (o.systemdUnit != null) {
+            String migrated = svc.migrateSystemdUnit(FileUtil.read(o.systemdUnit), o.systemdUnit.toString());
+            if (!o.dryRun) {
+                Path dest = outRoot.resolve("systemd").resolve(FileUtil.fileName(o.systemdUnit));
+                FileUtil.write(dest, migrated);
+                report.fileWritten(dest.toString());
+            }
+        }
+        windowsService(svc);
+    }
+
+    private void windowsService(ServiceMigrator svc) throws IOException {
+        Path export = o.windowsServiceExport;
+        if (export == null && ctx.source.windowsServiceExe != null && FileUtil.isWindows()) {
+            export = exportRegistry();
+        }
+        if (export == null) {
+            if (ctx.source.layout == Layout.WINDOWS) {
+                ctx.add(Rules.WINDOWS_SERVICE.finding(Severity.WARNING).message("Windows service settings (JVM "
+                        + "options, heap) live in the registry; export them with: reg export \"HKLM\\SOFTWARE\\"
+                        + "Apache Software Foundation\\Procrun 2.0\\<ServiceName>\" service.reg /y  (or the "
+                        + "WOW6432Node key) and pass --windows-service-export service.reg").build());
+            }
+            return;
+        }
+        FileUtil.Text t = FileUtil.readText(export);
+        ServiceMigrator.ProcrunService old = ServiceMigrator.parseRegExport(t.content);
+        String newName = o.serviceName != null ? o.serviceName : "Tomcat" + ctx.targetVersion.major();
+        String script = svc.windowsInstallScript(old, newName, finalHome.toString(), finalBase.toString(),
+                o.javaHome == null ? null : o.javaHome.toString(), export.toString());
+        if (!o.dryRun) {
+            Path dest = ctx.outBase.resolve("bin/install-service-" + newName + ".bat");
+            FileUtil.write(dest, script);
+            report.fileWritten(dest.toString());
+        }
+    }
+
+    private Path exportRegistry() {
+        String name = FileUtil.fileName(ctx.source.windowsServiceExe).replace(".exe", "");
+        String svcName = Character.toUpperCase(name.charAt(0)) + name.substring(1);
+        for (String key : new String[] {"HKLM\\SOFTWARE\\Apache Software Foundation\\Procrun 2.0\\" + svcName,
+            "HKLM\\SOFTWARE\\WOW6432Node\\Apache Software Foundation\\Procrun 2.0\\" + svcName}) {
+            try {
+                Path out = Files.createTempFile("procrun-", ".reg");
+                io.github.tomcatupgrader.util.Proc.Result r = io.github.tomcatupgrader.util.Proc.run(
+                        List.of("reg", "export", key, out.toString(), "/y"), null, null, 30);
+                if (r.ok()) {
+                    return out;
+                }
+            } catch (IOException e) {
+                Log.debug("reg export failed: %s", e.getMessage());
+            }
+        }
+        return null;
+    }
+
+    private void writeApplyScript() throws IOException {
+        StringBuilder sb = new StringBuilder();
+        sb.append("#!/bin/sh\n# Generated by tomcat-upgrader. Copies the migrated files into place.\n")
+                .append("# Install the ").append(newPackage).append(" package first (e.g. apt install ")
+                .append(newPackage).append(").\nset -e\nSTAGING=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\n")
+                .append("STAMP=$(date +%Y%m%d%H%M%S)\n")
+                .append("for d in etc var; do\n  [ -d \"$STAGING/$d\" ] || continue\n")
+                .append("  (cd \"$STAGING\" && find \"$d\" -type f) | while read -r f; do\n")
+                .append("    if [ -e \"/$f\" ]; then cp -p \"/$f\" \"/$f.pre-upgrade-$STAMP\"; fi\n")
+                .append("    mkdir -p \"$(dirname \"/$f\")\"\n    cp -p \"$STAGING/$f\" \"/$f\"\n  done\ndone\n")
+                .append("echo \"Done. Backups use the suffix .pre-upgrade-$STAMP\"\n");
+        Path p = outRoot.resolve("apply.sh");
+        FileUtil.write(p, sb.toString());
+        FileUtil.makeExecutable(p);
+        report.fileWritten(p.toString());
+    }
+
+    // ------------------------------------------------------------------ next steps
+
+    private void nextSteps() {
+        TomcatInstallation src = ctx.source;
+        long errors = report.openErrors();
+        if (errors > 0) {
+            report.nextStep("Resolve the " + errors + " open error(s) listed under 'Action required'.");
+        }
+        if (ctx.targetJava == null || ctx.targetJava.feature() < ctx.targetVersion.minimumJava()) {
+            report.nextStep("Install Java " + ctx.targetVersion.minimumJava() + "+ (Java 21 or 25 LTS recommended) and "
+                    + "point JAVA_HOME of the new instance to it.");
+        }
+        if (o.dryRun) {
+            report.nextStep("Run 'tomcat-upgrader migrate' with the same options and --output <dir> to write the "
+                    + "migrated installation.");
+            return;
+        }
+        switch (src.layout) {
+            case DEBIAN:
+                report.nextStep("Install the " + newPackage + " package, review the staged files under " + outRoot
+                        + ", then run " + outRoot.resolve("apply.sh") + " as root.");
+                report.nextStep("systemctl stop " + src.packageName + " && systemctl disable " + src.packageName
+                        + " && systemctl enable --now " + newPackage);
+                break;
+            case RPM:
+                report.nextStep("Upgrade the tomcat package, review the staged files under " + outRoot + ", then run "
+                        + outRoot.resolve("apply.sh") + " as root and restart the service.");
+                break;
+            case WINDOWS:
+                report.nextStep("Stop the old service, then run bin\\install-service-*.bat from the new installation "
+                        + "(if generated) or bin\\service.bat install.");
+                break;
+            default:
+                report.nextStep("Stop the old instance, start the new one with " + finalHome.resolve("bin/startup.sh")
+                        + (src.separateBase() ? " (CATALINA_BASE=" + finalBase + ")" : "")
+                        + ", and update service units or symlinks (see systemd/ if generated).");
+        }
+        if (!o.verify) {
+            report.nextStep("Smoke-test the new instance: tomcat-upgrader verify --home " + ctx.outHome + " --base "
+                    + ctx.outBase + (o.javaHome != null ? " --java-home " + o.javaHome : ""));
+        }
+        report.nextStep("Rollback: the old installation was not modified; stop the new instance and start the old "
+                + "one again.");
+    }
+
+    /** Count of open errors, used for the exit code. */
+    public long openErrors() {
+        return report.openErrors();
+    }
+
+    static String sev(Finding f) {
+        return f.severity().name();
+    }
+}

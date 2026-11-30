@@ -1,0 +1,461 @@
+package io.github.tomcatupgrader.apps;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.security.CodeSource;
+import java.util.ArrayList;
+import java.util.Enumeration;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
+import java.util.jar.JarOutputStream;
+
+import org.apache.tomcat.jakartaee.Migration;
+
+import io.github.tomcatupgrader.bytecode.ArchiveScanner;
+import io.github.tomcatupgrader.bytecode.Namespaces;
+import io.github.tomcatupgrader.config.ServerXmlMigrator;
+import io.github.tomcatupgrader.config.WebXmlMigrator;
+import io.github.tomcatupgrader.core.Finding.Severity;
+import io.github.tomcatupgrader.core.MigrationContext;
+import io.github.tomcatupgrader.core.Options;
+import io.github.tomcatupgrader.core.Report;
+import io.github.tomcatupgrader.rules.Rules;
+import io.github.tomcatupgrader.util.FileUtil;
+import io.github.tomcatupgrader.util.Log;
+import io.github.tomcatupgrader.xml.XmlDocument;
+import io.github.tomcatupgrader.xml.XmlElement;
+
+/** Finds every deployed web application of an installation and migrates it. */
+public final class WebappMigrator {
+
+    public static final Set<String> STOCK_APPS = Set.of("ROOT", "docs", "examples", "manager", "host-manager");
+
+    /** A Host from server.xml. */
+    public static final class HostInfo {
+        public String engine;
+        public String name;
+        public String appBase;
+        public String legacyAppBase;
+        public Path srcAppBase;
+        public Path outAppBase;
+        public Path srcXmlBase;
+    }
+
+    /** A deployable application. */
+    public static final class AppEntry {
+        public HostInfo host;
+        public String name;
+        public Path src;
+        public String contextPath;
+        public Path descriptor;
+        public boolean external;
+    }
+
+    private final MigrationContext ctx;
+    private final AppConverter converter;
+    private final AppAnalyzer analyzer;
+    private final Path srcBase;
+    private final Path srcConf;
+    private final Path outBase;
+    private final Path outConf;
+    private final Map<Path, Map<String, String>> pendingXmlPatches = new LinkedHashMap<>();
+
+    public WebappMigrator(MigrationContext ctx, Path srcBase, Path srcConf, Path outBase, Path outConf) {
+        this.ctx = ctx;
+        this.converter = new AppConverter(ctx);
+        this.analyzer = new AppAnalyzer(ctx);
+        this.srcBase = srcBase;
+        this.srcConf = srcConf;
+        this.outBase = outBase;
+        this.outConf = outConf;
+    }
+
+    // ------------------------------------------------------------------ inventory
+
+    public List<HostInfo> hosts(String serverXml) {
+        List<HostInfo> out = new ArrayList<>();
+        XmlDocument d = XmlDocument.parse(serverXml);
+        for (XmlElement engine : d.root().descendants("Engine")) {
+            for (XmlElement h : engine.children("Host")) {
+                HostInfo hi = new HostInfo();
+                hi.engine = engine.attr("name", "Catalina");
+                hi.name = h.attr("name", "localhost");
+                hi.appBase = ctx.resolve(h.attr("appBase", "webapps"));
+                hi.legacyAppBase = ctx.resolve(h.attr("legacyAppBase", "webapps-javaee"));
+                Path ab = Paths.get(hi.appBase);
+                hi.srcAppBase = ab.isAbsolute() ? ab : srcBase.resolve(hi.appBase);
+                hi.outAppBase = ab.isAbsolute() ? outBase.resolve("appbase-" + hi.name) : outBase.resolve(hi.appBase);
+                String xmlBase = h.attr("xmlBase");
+                hi.srcXmlBase = xmlBase != null ? srcBase.resolve(ctx.resolve(xmlBase))
+                        : srcConf.resolve(hi.engine).resolve(hi.name);
+                if (ab.isAbsolute()) {
+                    ctx.add(Rules.APP_EXTERNAL.finding(Severity.WARNING).file("conf/server.xml").message("Host "
+                            + hi.name + " uses appBase " + hi.appBase + " outside CATALINA_BASE; migrated applications "
+                            + "are written to " + hi.outAppBase + " and the Host appBase is updated").build());
+                    pendingXmlPatches.computeIfAbsent(outConf.resolve("server.xml"), k -> new LinkedHashMap<>())
+                            .put("Host[name=" + hi.name + "]@appBase", hi.outAppBase.toString());
+                }
+                out.add(hi);
+            }
+        }
+        return out;
+    }
+
+    public List<AppEntry> apps(HostInfo h) throws IOException {
+        Map<String, AppEntry> byName = new LinkedHashMap<>();
+        for (Path p : FileUtil.list(h.srcAppBase)) {
+            String fn = FileUtil.fileName(p);
+            if (Files.isDirectory(p) && !fn.startsWith(".")) {
+                AppEntry a = new AppEntry();
+                a.host = h;
+                a.name = fn;
+                a.src = p;
+                byName.putIfAbsent(fn, a);
+            } else if (fn.toLowerCase().endsWith(".war")) {
+                AppEntry a = new AppEntry();
+                a.host = h;
+                a.name = fn.substring(0, fn.length() - 4);
+                a.src = p;
+                byName.put(a.name, a);
+            }
+        }
+        for (Path d : FileUtil.list(h.srcXmlBase)) {
+            String fn = FileUtil.fileName(d);
+            if (!fn.endsWith(".xml")) {
+                continue;
+            }
+            String name = fn.substring(0, fn.length() - 4);
+            try {
+                XmlDocument doc = XmlDocument.parse(FileUtil.read(d));
+                String docBase = doc.root().attr("docBase");
+                if (docBase == null) {
+                    continue;
+                }
+                Path db = Paths.get(ctx.resolve(docBase));
+                Path resolved = db.isAbsolute() ? db : h.srcAppBase.resolve(db.toString());
+                boolean inside = resolved.toAbsolutePath().normalize().startsWith(h.srcAppBase.toAbsolutePath().normalize());
+                AppEntry a = byName.get(name);
+                if (a == null || !inside) {
+                    a = new AppEntry();
+                    a.host = h;
+                    a.name = name;
+                    a.src = resolved;
+                    a.external = !inside;
+                    byName.put(name, a);
+                }
+                a.descriptor = d;
+            } catch (RuntimeException e) {
+                Log.debug("Cannot read descriptor %s: %s", d, e.getMessage());
+            }
+        }
+        for (AppEntry a : byName.values()) {
+            a.contextPath = contextPath(a.name);
+        }
+        return new ArrayList<>(byName.values());
+    }
+
+    static String contextPath(String name) {
+        if (name.equals("ROOT")) {
+            return "/";
+        }
+        String n = name;
+        int v = n.indexOf("##");
+        if (v >= 0) {
+            n = n.substring(0, v);
+        }
+        return "/" + n.replace('#', '/');
+    }
+
+    // ------------------------------------------------------------------ migration
+
+    public void migrateAll(String sourceServerXml, Path targetHome) throws IOException {
+        List<HostInfo> hosts = hosts(sourceServerXml);
+        boolean legacyUsed = false;
+        for (HostInfo h : hosts) {
+            Set<String> present = new LinkedHashSet<>();
+            for (AppEntry a : apps(h)) {
+                present.add(a.name);
+                if (STOCK_APPS.contains(a.name) && isStock(a) && !a.external) {
+                    stockApp(a, targetHome);
+                } else {
+                    legacyUsed |= userApp(a);
+                }
+            }
+            removeUnusedStockApps(h, present);
+        }
+        if (legacyUsed) {
+            ensureMigrationToolInLib();
+        }
+        applyXmlPatches();
+    }
+
+    private boolean isStock(AppEntry a) {
+        Path s = a.src;
+        if (!Files.isDirectory(s)) {
+            return false;
+        }
+        switch (a.name) {
+            case "manager":
+                return contains(s.resolve("WEB-INF/web.xml"), "org.apache.catalina.manager.ManagerServlet");
+            case "host-manager":
+                return contains(s.resolve("WEB-INF/web.xml"), "org.apache.catalina.manager.host.HostManagerServlet");
+            case "docs":
+                return Files.exists(s.resolve("RELEASE-NOTES.txt")) && Files.isDirectory(s.resolve("config"));
+            case "examples":
+                return Files.isDirectory(s.resolve("WEB-INF/classes")) && Files.exists(s.resolve("servlets"));
+            case "ROOT":
+                return Files.exists(s.resolve("tomcat.svg")) && Files.exists(s.resolve("RELEASE-NOTES.txt"));
+            default:
+                return false;
+        }
+    }
+
+    private static boolean contains(Path p, String s) {
+        try {
+            return Files.isRegularFile(p) && FileUtil.read(p).contains(s);
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private void stockApp(AppEntry a, Path targetHome) throws IOException {
+        Report.AppSummary sum = summary(a, "dir");
+        sum.namespace = "stock";
+        sum.action = "replaced with the " + ctx.targetVersion + " version";
+        Path out = a.host.outAppBase.resolve(a.name);
+        Path stockNew = targetHome == null ? null : targetHome.resolve("webapps").resolve(a.name);
+        if (!ctx.options.dryRun && !Files.isDirectory(out) && stockNew != null && Files.isDirectory(stockNew)) {
+            FileUtil.copyTree(stockNew, out);
+        }
+        String label = FileUtil.rel(srcBase, a.src);
+        Path srcCtx = a.src.resolve("META-INF/context.xml");
+        String stockCtxOld = ctx.stock.get(ctx.sourceVersion, "webapps/" + a.name + "/META-INF/context.xml");
+        if (Files.isRegularFile(srcCtx)) {
+            String mine = FileUtil.read(srcCtx);
+            if (stockCtxOld == null || !norm(mine).equals(norm(stockCtxOld))) {
+                String migrated = new ServerXmlMigrator(ctx).migrate(mine, label + "/META-INF/context.xml",
+                        ServerXmlMigrator.Kind.CONTEXT);
+                if (!ctx.options.dryRun) {
+                    FileUtil.write(out.resolve("META-INF/context.xml"), migrated);
+                }
+                ctx.add(Rules.STOCK_WEBAPP.finding(Severity.WARNING).file(label + "/META-INF/context.xml").fixed(true)
+                        .message("Kept your customized META-INF/context.xml of the " + a.name + " application; "
+                                + "compare it with the " + ctx.targetVersion + " default (for example new "
+                                + "CookieProcessor/Manager settings) before going live").build());
+                sum.action += ", customized context.xml kept";
+            }
+        }
+        Path srcWeb = a.src.resolve("WEB-INF/web.xml");
+        String stockWebOld = ctx.stock.get(ctx.sourceVersion, "webapps/" + a.name + "/WEB-INF/web.xml");
+        Path outWeb = out.resolve("WEB-INF/web.xml");
+        if (Files.isRegularFile(srcWeb) && stockWebOld != null && Files.isRegularFile(outWeb)) {
+            String mine = FileUtil.read(srcWeb);
+            if (!norm(mine).equals(norm(stockWebOld))) {
+                String merged = new WebXmlMigrator(ctx).mergeConfWebXml(stockWebOld, mine, FileUtil.read(outWeb),
+                        label + "/WEB-INF/web.xml");
+                if (!ctx.options.dryRun) {
+                    FileUtil.write(outWeb, merged);
+                }
+                sum.action += ", web.xml customizations merged";
+            }
+        }
+        ctx.report.addApp(sum);
+    }
+
+    private static String norm(String s) {
+        return s.replace("\r\n", "\n").trim();
+    }
+
+    private void removeUnusedStockApps(HostInfo h, Set<String> present) throws IOException {
+        if (ctx.options.includeStockApps || ctx.options.dryRun) {
+            return;
+        }
+        for (String n : STOCK_APPS) {
+            Path p = h.outAppBase.resolve(n);
+            if (!present.contains(n) && Files.isDirectory(p)) {
+                FileUtil.deleteTree(p);
+                ctx.add(Rules.STOCK_WEBAPP.finding(Severity.INFO).file(FileUtil.rel(outBase, p)).fixed(true)
+                        .message("Did not deploy the bundled '" + n + "' application because the old installation "
+                                + "did not have it (use --include-stock-apps to keep it)").build());
+            }
+        }
+    }
+
+    private Report.AppSummary summary(AppEntry a, String kind) {
+        Report.AppSummary s = new Report.AppSummary();
+        s.name = a.name;
+        s.path = a.src.toString();
+        s.contextPath = a.contextPath;
+        s.kind = kind;
+        return s;
+    }
+
+    /** Migrates one user application. Returns true when it was placed in the legacy app base. */
+    private boolean userApp(AppEntry a) throws IOException {
+        boolean war = Files.isRegularFile(a.src);
+        Report.AppSummary sum = summary(a, war ? "war" : "dir");
+        String label = a.external ? a.src.toString() : FileUtil.rel(srcBase, a.src);
+        if (!Files.exists(a.src)) {
+            ctx.add(Rules.APP_EXTERNAL.finding(Severity.ERROR).file(label).message("docBase of " + a.name
+                    + " does not exist").build());
+            sum.action = "missing";
+            ctx.report.addApp(sum);
+            return false;
+        }
+        Log.info("    application %s (%s)", a.name, label);
+        ArchiveScanner.Result scan = new ArchiveScanner(Namespaces.profile(ctx.options.profile)).scan(a.src);
+        analyzer.analyze(scan, label, false, sum);
+        AppAnalyzer.Namespace ns = AppAnalyzer.namespace(scan);
+        boolean convert = ctx.toJakarta() && (ns == AppAnalyzer.Namespace.JAVAX || ns == AppAnalyzer.Namespace.MIXED);
+        Path dest = a.external ? externalDir().resolve(FileUtil.fileName(a.src))
+                : a.host.outAppBase.resolve(FileUtil.fileName(a.src));
+        boolean legacy = false;
+        Options.AppsMode mode = ctx.options.appsMode;
+        if (mode == Options.AppsMode.SKIP) {
+            sum.action = "skipped (--apps skip)";
+        } else if (mode == Options.AppsMode.COPY || !convert) {
+            if (!ctx.options.dryRun) {
+                copy(a.src, dest);
+                converter.migrateDescriptors(dest, label);
+            }
+            sum.action = convert ? "copied unchanged (--apps copy): will NOT run on Tomcat " + ctx.targetVersion.line()
+                    : "copied (no conversion needed)";
+            if (convert) {
+                ctx.add(Rules.APP_CONVERTED.finding(Severity.ERROR).file(label).message("Application uses javax.* "
+                        + "and was copied unchanged; it cannot run on Tomcat " + ctx.targetVersion.line()).build());
+            }
+        } else if (mode == Options.AppsMode.LEGACY && !a.external) {
+            Path legacyDir = outBase.resolve(a.host.legacyAppBase).resolve(FileUtil.fileName(a.src));
+            if (!ctx.options.dryRun) {
+                copy(a.src, legacyDir);
+            }
+            legacy = true;
+            sum.action = "placed in " + a.host.legacyAppBase + " for conversion at deployment";
+            ctx.add(Rules.APP_CONVERTED.finding(Severity.INFO).file(label).fixed(!ctx.options.dryRun)
+                    .message("Placed in " + a.host.legacyAppBase + "/; Tomcat converts it to jakarta when deploying "
+                            + "(slower first start; tomcat-upgrader still checked it for removed APIs)").build());
+        } else {
+            if (!ctx.options.dryRun) {
+                Files.createDirectories(dest.getParent());
+                converter.convert(a.src, dest);
+                converter.migrateDescriptors(dest, label);
+            }
+            sum.action = ctx.options.dryRun ? "would be converted to jakarta" : "converted to jakarta";
+            ctx.add(Rules.APP_CONVERTED.finding(Severity.INFO).file(label).fixed(!ctx.options.dryRun)
+                    .message((ctx.options.dryRun ? "Would convert " : "Converted ") + a.name + " (javax packages: "
+                            + ArchiveScanner.summarize(scan.javaxPackages, 6) + ")").build());
+        }
+        if (a.external && mode != Options.AppsMode.SKIP) {
+            sum.output = dest.toString();
+            ctx.add(Rules.APP_EXTERNAL.finding(Severity.WARNING).file(label).fixed(true).message("docBase is outside "
+                    + "the installation; the migrated copy is " + dest + " and the context descriptor now points to it")
+                    .build());
+            if (a.descriptor != null) {
+                Path outDesc = outConf.resolve(FileUtil.rel(srcConf, a.descriptor));
+                pendingXmlPatches.computeIfAbsent(outDesc, k -> new LinkedHashMap<>()).put("Context@docBase",
+                        dest.toString());
+            }
+        } else {
+            sum.output = FileUtil.rel(outBase, dest);
+        }
+        ctx.report.addApp(sum);
+        return legacy;
+    }
+
+    private Path externalDir() {
+        return ctx.options.externalAppsDir != null ? ctx.options.externalAppsDir : outBase.resolve("external-apps");
+    }
+
+    private static void copy(Path src, Path dest) throws IOException {
+        if (Files.isDirectory(src)) {
+            FileUtil.copyTree(src, dest);
+        } else {
+            FileUtil.copyFile(src, dest);
+        }
+    }
+
+    /** Writes the shaded migration tool into lib/ so Tomcat can convert apps from legacyAppBase. */
+    private void ensureMigrationToolInLib() throws IOException {
+        if (ctx.options.dryRun) {
+            return;
+        }
+        Path lib = ctx.outHome.resolve("lib");
+        try {
+            for (Path p : FileUtil.list(lib)) {
+                if (FileUtil.fileName(p).startsWith("jakartaee-migration")) {
+                    return;
+                }
+            }
+        } catch (IOException e) {
+            // continue
+        }
+        Path dest = lib.resolve("jakartaee-migration-shaded.jar");
+        CodeSource cs = Migration.class.getProtectionDomain().getCodeSource();
+        if (cs == null) {
+            return;
+        }
+        Path from;
+        try {
+            from = Paths.get(cs.getLocation().toURI());
+        } catch (java.net.URISyntaxException e) {
+            return;
+        }
+        Files.createDirectories(lib);
+        if (Files.isRegularFile(from)) {
+            try (JarFile in = new JarFile(from.toFile()); OutputStream os = Files.newOutputStream(dest);
+                    JarOutputStream out = new JarOutputStream(os)) {
+                Enumeration<JarEntry> en = in.entries();
+                while (en.hasMoreElements()) {
+                    JarEntry e = en.nextElement();
+                    if (e.isDirectory() || !e.getName().startsWith("org/apache/tomcat/jakartaee/")) {
+                        continue;
+                    }
+                    out.putNextEntry(new JarEntry(e.getName()));
+                    try (InputStream is = in.getInputStream(e)) {
+                        is.transferTo(out);
+                    }
+                    out.closeEntry();
+                }
+            }
+            ctx.add(Rules.APP_CONVERTED.finding(Severity.INFO).file("lib/jakartaee-migration-shaded.jar").fixed(true)
+                    .message("Added the Apache migration tool to lib/ so Tomcat can convert applications placed in the "
+                            + "legacy app base").build());
+        }
+    }
+
+    /** Applies attribute changes to output XML files: key "Element[name=x]@attr" or "Element@attr". */
+    private void applyXmlPatches() throws IOException {
+        if (ctx.options.dryRun) {
+            return;
+        }
+        for (Map.Entry<Path, Map<String, String>> f : pendingXmlPatches.entrySet()) {
+            if (!Files.isRegularFile(f.getKey())) {
+                continue;
+            }
+            FileUtil.Text t = FileUtil.readText(f.getKey());
+            XmlDocument d = XmlDocument.parse(t.content);
+            for (Map.Entry<String, String> p : f.getValue().entrySet()) {
+                String sel = p.getKey().substring(0, p.getKey().indexOf('@'));
+                String attr = p.getKey().substring(p.getKey().indexOf('@') + 1);
+                String el = sel.contains("[") ? sel.substring(0, sel.indexOf('[')) : sel;
+                String nameFilter = sel.contains("[name=") ? sel.substring(sel.indexOf("[name=") + 6, sel.length() - 1)
+                        : null;
+                for (XmlElement e : d.allElements()) {
+                    if (e.is(el) && (nameFilter == null || nameFilter.equals(e.attr("name")))) {
+                        d.setAttr(e, attr, p.getValue());
+                    }
+                }
+            }
+            FileUtil.write(f.getKey(), t, d.render());
+        }
+    }
+}

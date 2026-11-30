@@ -1,0 +1,61 @@
+package io.github.tomcatupgrader.apps;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+import io.github.tomcatupgrader.bytecode.ArchiveScanner;
+import io.github.tomcatupgrader.bytecode.Namespaces;
+import io.github.tomcatupgrader.core.Finding.Severity;
+import io.github.tomcatupgrader.core.MigrationContext;
+import io.github.tomcatupgrader.core.Report;
+import io.github.tomcatupgrader.rules.Rules;
+import io.github.tomcatupgrader.util.FileUtil;
+import io.github.tomcatupgrader.util.Log;
+
+/** The {@code scan} and {@code convert} commands for a single WAR, JAR or exploded application. */
+public final class ArtifactTool {
+
+    private final MigrationContext ctx;
+
+    public ArtifactTool(MigrationContext ctx) {
+        this.ctx = ctx;
+    }
+
+    public Report.AppSummary scan(Path artifact) throws IOException {
+        Log.step("Scanning %s for Tomcat %s", artifact, ctx.targetVersion);
+        ArchiveScanner.Result r = new ArchiveScanner(Namespaces.profile(ctx.options.profile)).scan(artifact);
+        Report.AppSummary s = new Report.AppSummary();
+        s.name = FileUtil.fileName(artifact);
+        s.path = artifact.toString();
+        s.kind = Files.isDirectory(artifact) ? "dir" : FileUtil.fileName(artifact).endsWith(".jar") ? "jar" : "war";
+        new AppAnalyzer(ctx).analyze(r, s.name, false, s);
+        AppAnalyzer.Namespace ns = AppAnalyzer.namespace(r);
+        s.action = ns == AppAnalyzer.Namespace.JAVAX || ns == AppAnalyzer.Namespace.MIXED
+                ? (ctx.targetVersion.isJakarta() ? "needs javax -> jakarta conversion" : "ok for Tomcat 9")
+                : "no namespace conversion needed";
+        ctx.add(Rules.APP_SUMMARY.finding(Severity.INFO).file(s.name).message(r.classCount + " classes, "
+                + r.jars.size() + " jars, " + r.jspCount + " JSPs; namespace " + ns.name().toLowerCase()
+                + (r.maxJava > 0 ? "; compiled for Java " + r.maxJava : "")).build());
+        ctx.report.addApp(s);
+        return s;
+    }
+
+    public void convert(Path in, Path out) throws IOException {
+        Report.AppSummary s = scan(in);
+        if (ctx.options.dryRun) {
+            return;
+        }
+        AppConverter c = new AppConverter(ctx);
+        boolean changed = c.convert(in, out);
+        int descriptors = 0;
+        if (!FileUtil.fileName(in).endsWith(".jar")) {
+            descriptors = c.migrateDescriptors(out, FileUtil.fileName(out));
+        }
+        s.output = out.toString();
+        s.action = (changed ? "converted to jakarta" : "copied (nothing to convert)")
+                + (descriptors > 0 ? ", " + descriptors + " descriptor(s) migrated" : "");
+        ctx.add(Rules.APP_CONVERTED.finding(Severity.INFO).file(s.name).fixed(true).message(s.action + " -> " + out)
+                .build());
+    }
+}

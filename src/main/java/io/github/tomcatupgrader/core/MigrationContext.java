@@ -1,0 +1,117 @@
+package io.github.tomcatupgrader.core;
+
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+import io.github.tomcatupgrader.discovery.JavaRuntime;
+import io.github.tomcatupgrader.discovery.TomcatInstallation;
+import io.github.tomcatupgrader.stock.StockConfig;
+
+/** State shared by all migration steps of one run. */
+public final class MigrationContext {
+
+    /** An attribute to set on configuration elements, derived from a removed system property. */
+    public static final class PendingAttribute {
+        /** Element selector: Connector, Engine, Context, Manager, SingleSignOn, JspServlet, ContextParam. */
+        public final String element;
+        public final String attribute;
+        public final String value;
+        public final String origin;
+
+        public PendingAttribute(String element, String attribute, String value, String origin) {
+            this.element = element;
+            this.attribute = attribute;
+            this.value = value;
+            this.origin = origin;
+        }
+    }
+
+    public final Options options;
+    public final Report report;
+    public TomcatInstallation source;
+    public TomcatVersion sourceVersion;
+    public TomcatVersion targetVersion;
+    /** CATALINA_HOME of the target distribution (stock files and stock webapps come from here). */
+    public Path targetHome;
+    /** Output CATALINA_HOME and CATALINA_BASE. Equal unless the source used a separate base. */
+    public Path outHome;
+    public Path outBase;
+    public JavaRuntime targetJava;
+    public StockConfig stock = StockConfig.bundled();
+    /** catalina.properties values and -D options, used to resolve ${...} in configuration. */
+    public final Map<String, String> properties = new LinkedHashMap<>();
+    public final List<PendingAttribute> pendingAttributes = new ArrayList<>();
+
+    public MigrationContext(Options options, Report report) {
+        this.options = options;
+        this.report = report;
+    }
+
+    public boolean crossed(Since since) {
+        return since != null && since.crossed(sourceVersion, targetVersion);
+    }
+
+    public boolean inTarget(Since since) {
+        return since != null && since.in(targetVersion);
+    }
+
+    public boolean toJakarta() {
+        return !sourceVersion.isJakarta() && targetVersion.isJakarta();
+    }
+
+    public void add(Finding f) {
+        report.add(f);
+    }
+
+    /** Resolves ${name} and ${name:-default} like Tomcat's digester does (unknown names are left as they are). */
+    public String resolve(String value) {
+        if (value == null || value.indexOf("${") < 0) {
+            return value;
+        }
+        StringBuilder sb = new StringBuilder();
+        int i = 0;
+        while (i < value.length()) {
+            int s = value.indexOf("${", i);
+            if (s < 0) {
+                sb.append(value.substring(i));
+                break;
+            }
+            int e = value.indexOf('}', s);
+            if (e < 0) {
+                sb.append(value.substring(i));
+                break;
+            }
+            sb.append(value, i, s);
+            String expr = value.substring(s + 2, e);
+            String def = null;
+            int d = expr.indexOf(":-");
+            if (d >= 0) {
+                def = expr.substring(d + 2);
+                expr = expr.substring(0, d);
+            }
+            String v = properties.get(expr);
+            if (v == null) {
+                v = System.getenv(expr.startsWith("env.") ? expr.substring(4) : "\u0000");
+            }
+            if (v == null) {
+                v = def;
+            }
+            sb.append(v != null ? v : value.substring(s, e + 1));
+            i = e + 1;
+        }
+        return sb.toString();
+    }
+
+    public String rel(Path p) {
+        if (outBase != null && p.toAbsolutePath().normalize().startsWith(outBase.toAbsolutePath().normalize())) {
+            return io.github.tomcatupgrader.util.FileUtil.rel(outBase, p);
+        }
+        if (source != null && p.toAbsolutePath().normalize().startsWith(source.base.toAbsolutePath().normalize())) {
+            return io.github.tomcatupgrader.util.FileUtil.rel(source.base, p);
+        }
+        return p.toString();
+    }
+}

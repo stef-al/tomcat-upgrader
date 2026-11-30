@@ -1,0 +1,158 @@
+package io.github.tomcatupgrader.apps;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.Enumeration;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.logging.Level;
+import java.util.logging.Logger;
+import java.util.zip.CRC32;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
+import java.util.zip.ZipOutputStream;
+
+import org.apache.tomcat.jakartaee.EESpecProfiles;
+import org.apache.tomcat.jakartaee.Migration;
+
+import io.github.tomcatupgrader.config.ServerXmlMigrator;
+import io.github.tomcatupgrader.config.WebXmlMigrator;
+import io.github.tomcatupgrader.core.MigrationContext;
+import io.github.tomcatupgrader.util.FileUtil;
+
+/**
+ * Converts applications and libraries from javax to jakarta with the Apache Tomcat migration tool for Jakarta EE,
+ * then migrates the Tomcat-specific descriptors inside them (META-INF/context.xml, WEB-INF/web.xml).
+ */
+public final class AppConverter {
+
+    private final MigrationContext ctx;
+
+    public AppConverter(MigrationContext ctx) {
+        this.ctx = ctx;
+        Logger.getLogger("org.apache.tomcat.jakartaee").setLevel(Level.WARNING);
+    }
+
+    /** Converts {@code source} (WAR, JAR or directory) to {@code dest}. Returns true if anything changed. */
+    public boolean convert(Path source, Path dest) throws IOException {
+        Migration m = new Migration();
+        m.setSource(source.toFile());
+        m.setDestination(dest.toFile());
+        try {
+            m.setEESpecProfile(EESpecProfiles.valueOf(ctx.options.profile.toUpperCase()));
+        } catch (IllegalArgumentException e) {
+            m.setEESpecProfile(EESpecProfiles.TOMCAT);
+        }
+        if (dest.getParent() != null) {
+            Files.createDirectories(dest.getParent());
+        }
+        m.execute();
+        return m.hasConverted();
+    }
+
+    /**
+     * Applies Tomcat rules to the descriptors of a web application in place (directory or WAR). Returns the number of
+     * files changed.
+     */
+    public int migrateDescriptors(Path app, String label) throws IOException {
+        Map<String, String> changed = new LinkedHashMap<>();
+        if (Files.isDirectory(app)) {
+            Path ctxXml = app.resolve("META-INF/context.xml");
+            if (Files.isRegularFile(ctxXml)) {
+                FileUtil.Text t = FileUtil.readText(ctxXml);
+                String out = new ServerXmlMigrator(ctx).migrate(t.content, label + "!/META-INF/context.xml",
+                        ServerXmlMigrator.Kind.CONTEXT);
+                if (!out.equals(t.content)) {
+                    FileUtil.write(ctxXml, t, out);
+                    changed.put("META-INF/context.xml", out);
+                }
+            }
+            Path webXml = app.resolve("WEB-INF/web.xml");
+            if (Files.isRegularFile(webXml)) {
+                FileUtil.Text t = FileUtil.readText(webXml);
+                String out = new WebXmlMigrator(ctx).applyRules(t.content, label + "!/WEB-INF/web.xml", false);
+                if (!out.equals(t.content)) {
+                    FileUtil.write(webXml, t, out);
+                    changed.put("WEB-INF/web.xml", out);
+                }
+            }
+            return changed.size();
+        }
+        try (ZipFile z = new ZipFile(app.toFile())) {
+            ZipEntry ce = z.getEntry("META-INF/context.xml");
+            if (ce != null) {
+                String in = read(z, ce);
+                String out = new ServerXmlMigrator(ctx).migrate(in, label + "!/META-INF/context.xml",
+                        ServerXmlMigrator.Kind.CONTEXT);
+                if (!out.equals(in)) {
+                    changed.put("META-INF/context.xml", out);
+                }
+            }
+            ZipEntry we = z.getEntry("WEB-INF/web.xml");
+            if (we != null) {
+                String in = read(z, we);
+                String out = new WebXmlMigrator(ctx).applyRules(in, label + "!/WEB-INF/web.xml", false);
+                if (!out.equals(in)) {
+                    changed.put("WEB-INF/web.xml", out);
+                }
+            }
+        }
+        if (!changed.isEmpty()) {
+            replaceEntries(app, changed);
+        }
+        return changed.size();
+    }
+
+    private static String read(ZipFile z, ZipEntry e) throws IOException {
+        try (InputStream in = z.getInputStream(e)) {
+            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        }
+    }
+
+    /** Rewrites a zip replacing some entries, keeping order, methods (STORED stays STORED) and other entries. */
+    public static void replaceEntries(Path zip, Map<String, String> replacements) throws IOException {
+        Map<String, byte[]> bytes = new LinkedHashMap<>();
+        for (Map.Entry<String, String> e : replacements.entrySet()) {
+            bytes.put(e.getKey(), e.getValue().getBytes(StandardCharsets.UTF_8));
+        }
+        replaceEntryBytes(zip, bytes);
+    }
+
+    public static void replaceEntryBytes(Path zip, Map<String, byte[]> replacements) throws IOException {
+        Path tmp = zip.resolveSibling(zip.getFileName() + ".tmp");
+        try (ZipFile z = new ZipFile(zip.toFile()); OutputStream os = Files.newOutputStream(tmp);
+                ZipOutputStream out = new ZipOutputStream(os)) {
+            Enumeration<? extends ZipEntry> en = z.entries();
+            while (en.hasMoreElements()) {
+                ZipEntry e = en.nextElement();
+                byte[] data;
+                if (replacements.containsKey(e.getName())) {
+                    data = replacements.get(e.getName());
+                } else {
+                    try (InputStream in = z.getInputStream(e)) {
+                        data = in.readAllBytes();
+                    }
+                }
+                ZipEntry n = new ZipEntry(e.getName());
+                n.setTime(e.getTime());
+                if (e.getMethod() == ZipEntry.STORED) {
+                    n.setMethod(ZipEntry.STORED);
+                    CRC32 crc = new CRC32();
+                    crc.update(data);
+                    n.setCrc(crc.getValue());
+                    n.setSize(data.length);
+                    n.setCompressedSize(data.length);
+                }
+                out.putNextEntry(n);
+                out.write(data);
+                out.closeEntry();
+            }
+        }
+        Files.move(tmp, zip, StandardCopyOption.REPLACE_EXISTING);
+    }
+}
