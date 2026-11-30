@@ -577,6 +577,11 @@ public final class ServerXmlMigrator {
     }
 
     private void ajp(XmlDocument doc, XmlElement c) {
+        if (ctx.crossed(Since.of("9.0.31", "10.0.0-M1")) && !c.hasAttr("allowedRequestAttributesPattern")) {
+            finding(Rules.BEHAVIOUR, Severity.INFO, c, "AJP requests carrying request attributes that Tomcat does not "
+                    + "recognize are now rejected with 403; list custom attributes your proxy sends in "
+                    + "allowedRequestAttributesPattern", false, null);
+        }
         if (c.hasAttr("requiredSecret")) {
             boolean removedInTarget = ctx.inTarget(Rules.AJP_REQUIRED_SECRET.since());
             if (c.hasAttr("secret")) {

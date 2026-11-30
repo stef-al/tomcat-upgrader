@@ -88,9 +88,9 @@ public final class Rules {
             Category.CONFIG, Since.of("9.0.31"), "The default address of the AJP connector changed to the loopback "
                     + "address.", MIG9, AJP11);
     public static final Rule MAX_PARAMETER_COUNT = new Rule("C109", "maxParameterCount default reduced to 1000",
-            Category.CONFIG, Since.of("9.0.74", "10.0:never", "10.1.8", "11.0.0-M5"),
-            "Requests with more than 1000 parameters (including multipart parts) are rejected by default.", MIG9,
-            MIG101, MIG11);
+            Category.CONFIG, Since.of("11.0.0-M5"), "Requests with more than 1000 parameters (including multipart "
+                    + "parts) are rejected by default. (9.0.74 and 10.1.8 only set 1000 in the stock server.xml; "
+                    + "their code default stays 10000.)", MIG9, MIG101, MIG11);
     public static final Rule REMOVED_ATTRIBUTE = new Rule("C110", "Attribute no longer supported", Category.CONFIG,
             null, "The attribute is not documented for the target version and would be ignored with a warning.",
             MIG101, MIG11);

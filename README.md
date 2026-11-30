@@ -1,63 +1,262 @@
 # tomcat-upgrader
 
-A single-jar command-line tool that upgrades Apache Tomcat 9.0, 10.1 and 11.0:
+A single-jar command-line tool that upgrades Apache Tomcat 9.0, 10.1 and 11.0 installations and everything that
+depends on them:
 
-- **major upgrades** to a newer line (9.0 to 10.1 or 11.0, 10.1 to 11.0), including the `javax` to `jakarta` move;
-- **minor upgrades** to a newer patch release of the same line (for example 9.0.85 to 9.0.124 or 10.1.20 to 10.1.62),
-  with the behaviour changes made in patch releases and the security fixes you gain.
+- **major upgrades** to a newer line: 9.0 → 10.1, 9.0 → 11.0, 10.1 → 11.0, including the `javax` → `jakarta`
+  namespace change;
+- **minor upgrades** to a newer patch release of the same line, e.g. 9.0.85 → 9.0.124 or 10.1.20 → 10.1.62, with
+  the behaviour changes made in patch releases and a list of the security fixes you gain.
 
-It upgrades the whole stack: the Tomcat installation with its configuration and customizations, the deployed
-applications and libraries, application source code, Spring Boot executables and container images.
+It works on the whole stack: the Tomcat installation with its configuration and customizations, deployed
+applications and server libraries, application source code (Maven, Gradle, Spring Boot), Spring Boot executable jars
+and container images. It never changes what it reads: results go to a new directory, together with a report that
+separates what was changed automatically from what needs a person.
 
-> **Status:** under active development. Major and minor upgrades pass the end-to-end suite in `src/test/e2e`
-> (119 checks) against Tomcat 9.0, 10.1 and 11.0 distributions: tarball, separate `CATALINA_BASE`, Debian package
-> layout, Windows service, containers, source projects and Spring Boot jars. Unit tests and full documentation are
-> being added. The jar has been built with `build.sh`; the Maven build is provided but has not been run yet.
+```
+java -jar tomcat-upgrader-1.0.0-all.jar migrate --source /opt/tomcat9 --output /opt/tomcat11 \
+     --target 11.0 --java-home /usr/lib/jvm/java-21-openjdk --verify
+```
 
-## What it does
+## Contents
 
-- **Installations** (Apache tarball with or without a separate `CATALINA_BASE`, Debian/Ubuntu and RHEL packages,
-  Windows service, official Docker image layout): detects the exact version, installs or reuses the target
-  distribution, and produces a migrated `CATALINA_BASE`:
-  - `server.xml`, `context.xml` and context descriptors are edited in place, keeping comments and formatting:
-    removed connectors and classes, SSL attributes moved to `SSLHostConfig`/`Certificate`, HTTP/2 settings, AJP
-    secret handling, `JDBCRealm` to `DataSourceRealm`, cookie processor, access log patterns, changed defaults.
-  - `catalina.properties`, `logging.properties`, `conf/web.xml` and `catalina.policy` are three-way merged
-    against the stock files of the exact source release, so your changes survive and new defaults arrive.
-  - `setenv.sh`/`setenv.bat`, `/etc/default/tomcatN`, systemd units and procrun (Windows service) parameters:
-    JVM options checked against the target JDK, legacy GC logging rewritten to `-Xlog`, Tomcat system
-    properties that became configuration attributes moved into `server.xml`/`context.xml`/`web.xml`.
-  - `lib/` and web applications: `javax.*` code converted to `jakarta.*` with the Apache Tomcat migration tool
-    (or deployed through `webapps-javaee`), and every class scanned for calls to APIs removed by the target.
-- **Source projects** (Maven, Gradle): dependencies, Spring Boot versions, plugins, Java level, `javax` imports
-  and descriptors; optionally through OpenRewrite.
-- **Spring Boot executable jars**: reports the embedded Tomcat and replaces it within its line.
-- **Containers**: Dockerfiles and Kubernetes manifests (official `tomcat` image tags, copied config files).
-- **Verification**: starts the migrated instance on shifted ports and probes every application.
-- **Reports** in Markdown, JSON and HTML: what changed automatically, what needs review, what blocks.
+- [What it handles](#what-it-handles)
+- [Build](#build)
+- [Major and minor upgrades](#major-and-minor-upgrades)
+- [Commands](#commands)
+- [How it works](#how-it-works)
+- [Reports and exit codes](#reports-and-exit-codes)
+- [Options](#options)
+- [Testing](#testing)
+- [Limitations](#limitations)
+- [Further reading](#further-reading)
+
+## What it handles
+
+| Input | What happens |
+|---|---|
+| `server.xml`, `context.xml`, context descriptors | Edited in place, keeping comments, attribute order and formatting. Removed elements stay as comments. APR connectors, connector-level SSL, HTTP/2 settings, AJP secrets, `JDBCRealm`, cookie processors, access log patterns, DBCP 1 pool names, mail sessions, changed defaults, removed classes and attributes. |
+| `catalina.properties`, `logging.properties`, `conf/web.xml`, `catalina.policy` | Three-way merge: the bundled stock file of your exact old release is the ancestor, so your changes survive and the new release's changes arrive. |
+| `setenv.sh`/`.bat`, `/etc/default/tomcatN`, systemd units and drop-ins, Windows services (procrun) | JVM options checked against the target Java (CMS, PermGen, GC logging → `-Xlog`, biased locking …); Tomcat system properties that became attributes moved into the configuration; `JAVA_HOME`, `-security`, renamed variables. |
+| `lib/`, `shared.loader` directories | `javax` jars converted with the Apache Tomcat migration tool, components that use removed Tomcat internals reported. |
+| Web applications (WARs, directories, external `docBase`) | Converted ahead of time (or deployed through `webapps-javaee`), descriptors migrated, bytecode scanned for APIs removed by the target, bundled container jars and frameworks reported. |
+| Maven/Gradle projects | Dependencies, Java level, `tomcat.version`, Spring Boot version, plugins, `javax` imports, `web.xml` schemas; optionally with OpenRewrite. |
+| Spring Boot executable jars | Embedded Tomcat reported; within its line replaced in the jar (nested jars stay STORED, index files updated). |
+| Dockerfiles, Kubernetes manifests, Helm values | Official `tomcat` image tags, JVM options in `ENV`/`env`, configuration files copied into images, embedded config maps. |
+| Installation layouts | Apache tarball (with or without a separate `CATALINA_BASE`), Debian/Ubuntu and RHEL packages (also from an extracted image or chroot), Windows service, official Docker image layout. |
 
 ## Build
 
 ```
-./build.sh          # JDK 11+, uses the Apache Tomcat migration tool jar (see the script header)
-mvn package         # or with Maven: target/tomcat-upgrader-1.0.0-all.jar (not yet exercised, see Status)
+./build.sh          # needs a JDK 11+ and the Apache Tomcat migration tool jar, see the script header
+./build.sh test     # also runs the unit tests
+mvn package         # alternative Maven build, produces target/tomcat-upgrader-1.0.0-all.jar
 ```
 
-## Use
+The tool runs on Java 11 or newer. The target Tomcat's Java (11 for 10.1, 17 for 11.0) is only needed for
+verification and is given with `--java-home`.
+
+## Major and minor upgrades
+
+`--target` chooses the release:
+
+| `--target` | Meaning |
+|---|---|
+| `11.0`, `10.1`, `9.0` | newest known release of that line |
+| `11.0.29` | exactly that release |
+| `patch` (or `minor`, `latest-patch`) | newest release of the line the installation already runs (a minor upgrade) |
+| omitted | newest 11.0 release |
+
+The upgrade type is derived from source and target and shown at the top of every report.
+
+**Major upgrades** convert applications and libraries to `jakarta`, apply the configuration changes between the
+lines (see [docs/BREAKING-CHANGES.md](docs/BREAKING-CHANGES.md)), check every JVM option against the new Java and
+scan applications for removed APIs.
+
+**Minor upgrades** keep the namespace: applications and libraries are copied, external applications stay where they
+are, JVM options are judged against the Java the installation already uses (they are left alone when it is not
+known and no `--java-home` is given). The configuration is still merged against the exact stock files of both
+releases, and the rules for changes made in patch releases apply: multipart part limits, `strictSni`, removed
+OpenSSL cipher aliases, `ProxyErrorReportValve`, `EncryptInterceptor`, Tomcat Native minimums and more. Releases the
+migration guides advise against (9.0.96, 9.0.109, 10.1.45) are flagged.
+
+**Security**: every report lists the published vulnerabilities the upgrade fixes and those the target still has,
+including announced ones whose fixing release is not out yet.
+
+## Commands
+
+### Installations: `analyze`, `migrate`, `verify`
 
 ```
-java -jar tomcat-upgrader-1.0.0-all.jar analyze --source /opt/tomcat9 --target 11.0
-java -jar tomcat-upgrader-1.0.0-all.jar migrate --source /opt/tomcat9 --output /opt/tomcat9-new --target patch
-java -jar tomcat-upgrader-1.0.0-all.jar migrate --source /opt/tomcat9 --output /opt/tomcat11 \
-     --target 11.0 --java-home /usr/lib/jvm/java-21-openjdk --verify
-java -jar tomcat-upgrader-1.0.0-all.jar help
+# report only
+java -jar tomcat-upgrader.jar analyze --source /opt/tomcat9 --target 10.1
+
+# tarball, CATALINA_HOME == CATALINA_BASE: the new distribution is installed into --output
+java -jar tomcat-upgrader.jar migrate --source /opt/tomcat9 --output /opt/tomcat11 --target 11.0 \
+     --java-home /usr/lib/jvm/java-21-openjdk --verify
+
+# separate CATALINA_BASE: a new base is written to --output; the new CATALINA_HOME is --target-home
+# (an unpacked distribution, left untouched) or <output>-home (installed by the tool)
+java -jar tomcat-upgrader.jar migrate --source /opt/tomcat10 --source-base /srv/tomcat/api \
+     --output /srv/tomcat/api-11 --target-home /opt/apache-tomcat-11.0.29 --systemd-unit /etc/systemd/system/api.service
+
+# Debian/Ubuntu package: files are staged as etc/, var/ and usr/ trees with an apply.sh
+java -jar tomcat-upgrader.jar migrate --source /var/lib/tomcat9 --output /tmp/tomcat10-staging --target 10.1
+
+# Windows service: pass the procrun settings exported from the registry
+reg export "HKLM\SOFTWARE\WOW6432Node\Apache Software Foundation\Procrun 2.0\Tomcat9" tomcat9.reg /y
+java -jar tomcat-upgrader.jar migrate --source C:\tomcat9 --output C:\tomcat11 --target 11.0 ^
+     --windows-service-export tomcat9.reg
+
+# minor upgrade to the newest patch release of the same line
+java -jar tomcat-upgrader.jar migrate --source /opt/tomcat9 --output /opt/tomcat9-new --target patch --verify
+
+# start an instance on shifted ports and probe its applications
+java -jar tomcat-upgrader.jar verify --home /opt/tomcat11 --java-home /usr/lib/jvm/java-21-openjdk \
+     --probe /shop/health
 ```
 
-The tool never changes the source installation: everything is written to `--output`, with a report in
-`<output>/upgrade-report/`.
+The target distribution comes from `--target-home` (unpacked) or `--target-dist` (a `.tar.gz`/`.zip`), otherwise it
+is downloaded from the Apache mirrors and checked against the published SHA-512 (`--mirror`, `--cache-dir`,
+`--offline`). Applications are converted ahead of time by default; `--apps legacy` deploys them through
+`webapps-javaee` instead, `--apps copy` copies them unchanged, `--apps skip` leaves them out.
+
+`--verify` copies the migrated base to a temporary directory, shifts every port by `--port-offset` (10000), starts
+Tomcat with the target Java, requests every application (and `--probe` paths), stops it and adds the results and
+the startup log's problems to the report.
+
+### Single artifacts: `scan`, `convert`
+
+```
+java -jar tomcat-upgrader.jar scan --in shop.war --target 11.0
+java -jar tomcat-upgrader.jar convert --in shop.war --out shop-jakarta.war --target 11.0
+```
+
+### Source projects: `source`
+
+```
+java -jar tomcat-upgrader.jar source --project ~/src/shop --output ~/src/shop-11 --target 11.0
+java -jar tomcat-upgrader.jar source --project ~/src/orders --in-place --target 11.0 --spring-boot-version 4.0.0
+java -jar tomcat-upgrader.jar source --project ~/src/orders --output ~/src/orders-new --engine openrewrite --run-build
+java -jar tomcat-upgrader.jar source --project ~/src/orders --output ~/src/orders-patch --target patch
+```
+
+The built-in engine updates dependencies, plugins, the Java level and `tomcat.version`, converts `javax` references
+(all Jakarta EE packages), fixes simple removed-API calls and reports the rest. `--engine openrewrite` runs the
+OpenRewrite Jakarta EE and Spring Boot recipes through Maven or Gradle. For a minor upgrade of a Spring Boot project
+the embedded Tomcat is pinned with the `tomcat.version` property.
+
+### Spring Boot executable jars: `springboot`
+
+```
+java -jar tomcat-upgrader.jar springboot --jar orders.jar --target 10.1.62 --output orders-patched.jar
+```
+
+Within the embedded line the Tomcat jars are replaced (from Maven Central, checked against the published SHA-1, or
+from `--embed-jars-dir`). Moving to another line requires a Spring Boot upgrade in source.
+
+### Containers: `container`
+
+```
+java -jar tomcat-upgrader.jar container --dockerfile docker/Dockerfile --k8s deploy/ --output out --target 11.0 \
+     --docker-java 21
+```
+
+### Other
+
+- `jvm-options --target 11.0 --java-home JDK -- -Xmx1g -XX:+UseConcMarkSweepGC …` migrates an option list.
+- `rules` prints the rule catalog ([docs/RULES.md](docs/RULES.md)).
+
+## How it works
+
+1. **Detect** the installation: layout, `CATALINA_HOME`/`CATALINA_BASE`, exact version (from `catalina.jar`), Java,
+   environment files, units and services.
+2. **Resolve** the target release and Java; derive the upgrade type.
+3. **Install** or reuse the target distribution and plan the output (layout-specific).
+4. **Scripts and services**: JVM options, `JAVA_HOME`, renamed variables; Tomcat system properties are collected
+   and turned into configuration attributes where the target has them.
+5. **Configuration**: XML files are edited with a source-preserving editor (every edit is a text patch, the result is
+   re-parsed to prove it is well formed); properties, `conf/web.xml` and the policy are three-way merged.
+6. **Libraries and applications**: converted, copied or relocated; bytecode and descriptors are analysed.
+7. **Verify** (optional) and **report**.
+
+Edits that change behaviour, not only syntax, are listed under "Review". `--preserve-behavior` pins old defaults
+where Tomcat offers an attribute for them (for example `maxParameterCount`, AJP `secretRequired`, session
+persistence, `ProxyErrorReportValve` redirects).
+
+The rules are driven by data extracted from the Tomcat sources of every release: documented attributes per element,
+the public API of each line, the stock configuration of every tag, the security pages, and a probe of JVM options on
+JDK 8 to 25 (see [tools/data](tools/data/README.md)).
+
+## Reports and exit codes
+
+Reports are written as Markdown, JSON and HTML (`--format`): to `<output>/upgrade-report/` for `migrate` and
+`container`, to `<output>-upgrade-report/` next to a migrated project for `source`, and to `./tomcat-upgrade-report/`
+(`./tomcat-verify-report/` for `verify`) otherwise. `--report-dir` chooses another directory.
+
+- **Action required**: errors the tool could not fix (removed APIs used by your code, missing classes …);
+- **Review**: behaviour changes and edits worth a look (entries marked "changed" were already edited);
+- **Changed automatically**: everything else the tool edited;
+- **Information**: context, security fixes gained, behaviour notes.
+
+Exit codes: `0` done, `2` done with open errors, `1` failure, `64` usage error.
+
+## Options
+
+| Option | Purpose |
+|---|---|
+| `--source DIR` | installation (CATALINA_HOME, or a CATALINA_BASE / conf directory) |
+| `--source-base DIR` | CATALINA_BASE when separate |
+| `--target VERSION` | `11.0`, `10.1`, `9.0`, an exact version or `patch` |
+| `--output DIR` | where the migrated installation (or project) is written; must be empty (`--force`) |
+| `--target-home DIR` / `--target-dist FILE` | target distribution to use instead of downloading |
+| `--java-home JDK` | Java the new instance runs on (checks JVM options, used by `--verify`) |
+| `--layout auto\|tarball\|debian\|rpm\|windows\|docker` | override layout detection |
+| `--apps convert\|legacy\|copy\|skip` | how applications are handled (default `convert`) |
+| `--profile tomcat\|ee` | migration tool profile (`ee` is the default for source projects) |
+| `--preserve-behavior` | pin old defaults where possible |
+| `--include-stock-apps` | keep bundled webapps the old installation did not have |
+| `--windows-service-export FILE`, `--service-name NAME` | procrun settings and the new service name |
+| `--systemd-unit FILE` | a unit of a tarball installation to migrate |
+| `--verify`, `--port-offset N`, `--verify-timeout S`, `--probe PATH` | verification |
+| `--report-dir DIR`, `--format md,json,html` | reports |
+| `--offline`, `--cache-dir DIR`, `--mirror URL`, `--allow-unverified` | downloads |
+| `--no-comments` | delete removed elements instead of commenting them out |
+| `--no-jvm-probe` | do not start the target JVM to check unknown options |
+| `--quiet`, `--verbose` | console output |
+| `--project DIR`, `--in-place`, `--engine builtin\|openrewrite`, `--run-build`, `--spring-boot-version X`, `--update-taglib-uris` | source projects |
+| `--jar FILE`, `--embed-jars-dir DIR` | Spring Boot jars |
+| `--dockerfile FILE`, `--context DIR`, `--k8s FILE\|DIR`, `--docker-java N` | containers |
+
+## Testing
+
+- **Unit tests**: `./build.sh test` (JUnit 5).
+- **Not yet exercised end to end**: downloads from the Apache mirrors and Maven Central (the suite uses local
+  distributions), the Maven build (`build.sh` is the tested build), the OpenRewrite engine, and a real Windows host.
+- **End-to-end**: `src/test/e2e/run-e2e.sh WORK_DIR` builds synthetic, heavily customized installations (Tomcat 9
+  tarball, Tomcat 10.1 with separate base and systemd unit, Debian package layout, Windows service, Docker and
+  Kubernetes files, Maven/Gradle/Spring Boot projects, a Spring Boot jar) and migrates them, starting the results on
+  real distributions and probing every test application. It needs `TC9_HOME`, `TC101_HOME`, `TC11_HOME` (and
+  `TC9_NEW_HOME`, `TC101_NEW_HOME` for the minor-upgrade scenarios). Without network access the scripts in
+  [tools/dev](tools/dev/README.md) assemble such distributions.
+
+## Limitations
+
+- Binary conversion with the migration tool is reliable for most applications, but frameworks with native Jakarta
+  releases (Spring 6, Hibernate 6, Jersey 3 …) should be upgraded in source; the report says which.
+- Calls to removed APIs are found in compiled code but only simple cases are fixed automatically in source.
+- Helm templates and Dockerfiles that build Tomcat from scratch are reported, not rewritten.
+- Windows services are migrated from a registry export; the generated script is run by an administrator.
+- The rules cover Tomcat releases up to 9.0.124, 10.1.62 and 11.0.29; newer releases work but their changes are
+  not yet in the rules (regenerate the data with `tools/data`).
+
+## Further reading
+
+- [docs/BREAKING-CHANGES.md](docs/BREAKING-CHANGES.md): what changes between the lines and inside them, with sources
+- [docs/RULES.md](docs/RULES.md): every rule with the release that introduced the change
 
 ## License
 
 GPL-3.0, see [LICENSE](LICENSE). The bundled stock configuration files come from Apache Tomcat and the
-`javax`→`jakarta` conversion uses the Apache Tomcat migration tool for Jakarta EE; both are licensed under the
+`javax` → `jakarta` conversion uses the Apache Tomcat migration tool for Jakarta EE; both are licensed under the
 Apache License 2.0 (see [NOTICE](NOTICE)).

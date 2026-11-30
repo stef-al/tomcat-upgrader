@@ -366,8 +366,7 @@ public final class InstallUpgrader {
         String[][] behaviour = {
             {"10.0.0-M1", "conf/web.xml sets UTF-8 as default request and response encoding"},
             {"10.0.0-M1", "log files are only created once something is written to them"},
-            {"10.1.0-M1", "Tomcat no longer adds an Expires header for CONFIDENTIAL transport-guarantee "
-                    + "(Cache-Control: private only)"},
+
             {"10.1.0-M5", "after a committed response hits an error page the connection is closed immediately"},
             {"10.1.0-M1", "requests using the 'identity' transfer encoding are rejected with 501"},
             {"10.1.0-M2", "ServletContext.getResourcePaths() skips symbolic links unless allowLinking=true"},
@@ -387,6 +386,11 @@ public final class InstallUpgrader {
         }
         // Changes made in patch releases of each line (the first version per line is listed).
         String[][] patchReleases = {
+            {"9.0.51,10.0.9,10.1.0-M3", "Tomcat no longer adds an Expires header for a CONFIDENTIAL "
+                    + "transport-guarantee (Cache-Control: private only); set caching headers in the application if "
+                    + "you relied on it"},
+            {"9.0.53,10.0.11,10.1.0-M5", "multipart uploads in progress are buffered with java.nio.file.Files: give "
+                    + "the JVM enough direct memory (-XX:MaxDirectMemorySize) for concurrent uploads"},
             {"9.0.49,10.0.8,10.1.0-M2", "HTTP/2 overhead protection is stricter (overheadCountFactor 10): clients "
                     + "that send many small or empty frames may be disconnected"},
             {"9.0.68,10.1.1,11.0.0-M1", "requests with a malformed Content-Length header are always rejected (400)"},
@@ -409,6 +413,31 @@ public final class InstallUpgrader {
             }
         }
         io.github.tomcatupgrader.security.SecurityFindings.report(ctx, ctx.sourceVersion, ctx.targetVersion, null);
+        knownBadReleases();
+    }
+
+    /** Releases the migration guides say to avoid for some configurations. */
+    private void knownBadReleases() {
+        String t = ctx.targetVersion.toString();
+        if (t.equals("9.0.109") || t.equals("10.1.45")) {
+            boolean fileStore = false;
+            try {
+                for (String f : new String[] {"server.xml", "context.xml"}) {
+                    java.nio.file.Path p = ctx.source.conf.resolve(f);
+                    fileStore |= java.nio.file.Files.isRegularFile(p) && FileUtil.read(p).contains("FileStore");
+                }
+            } catch (IOException e) {
+                Log.debug("Cannot read configuration: %s", e.getMessage());
+            }
+            ctx.add(Rules.BEHAVIOUR.finding(fileStore ? Severity.ERROR : Severity.INFO).message("Tomcat " + t
+                    + " was released without some FileStore support classes" + (fileStore ? " and this installation "
+                            + "uses FileStore: choose another release" : "; avoid it if you use FileStore sessions"))
+                    .build());
+        }
+        if (t.equals("9.0.96")) {
+            ctx.add(Rules.BEHAVIOUR.finding(Severity.WARNING).message("JSPs compiled before 9.0.96 are not binary "
+                    + "compatible with 9.0.96 (fixed in 9.0.97): prefer 9.0.97+ or recompile precompiled JSPs").build());
+        }
     }
 
     // ------------------------------------------------------------------ scripts and services
