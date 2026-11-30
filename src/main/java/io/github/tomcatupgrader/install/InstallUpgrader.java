@@ -174,7 +174,10 @@ public final class InstallUpgrader {
             }
         }
         if (o.targetVersion != null) {
-            TomcatVersion requested = dist.resolveVersion(o.targetVersion);
+            String wanted = o.targetVersion.trim().toLowerCase(java.util.Locale.ROOT);
+            // "--target patch": newest release of the line already installed (a minor upgrade)
+            TomcatVersion requested = wanted.equals("patch") || wanted.equals("minor") || wanted.equals("latest-patch")
+                    ? dist.resolveVersion(ctx.sourceVersion.line()) : dist.resolveVersion(o.targetVersion);
             if (tv != null && !tv.equals(requested) && o.targetVersion.split("\\.").length >= 3) {
                 throw new IllegalArgumentException("--target " + requested + " does not match the provided "
                         + "distribution (" + tv + ")");
@@ -189,6 +192,10 @@ public final class InstallUpgrader {
         if (tv.compareTo(ctx.sourceVersion) < 0) {
             throw new IllegalArgumentException("Downgrades are not supported (" + ctx.sourceVersion + " -> " + tv + ")");
         }
+        if (tv.equals(ctx.sourceVersion) && !o.force) {
+            throw new IllegalArgumentException("The installation already runs Tomcat " + tv + " (use --force to "
+                    + "rebuild it anyway)");
+        }
         if (tv.line().equals("10.0")) {
             throw new IllegalArgumentException("Tomcat 10.0 reached end of life in 2022; use 10.1 or 11.0");
         }
@@ -197,7 +204,10 @@ public final class InstallUpgrader {
                     + "not included", tv, tv.line());
         }
         ctx.targetVersion = tv;
-        Log.step("Target: Tomcat %s", tv);
+        boolean minor = ctx.sourceVersion.line().equals(tv.line());
+        Log.step("Target: Tomcat %s (%s upgrade)", tv, minor ? "minor" : "major");
+        report.meta("Upgrade type", minor ? "minor (patch releases of the " + tv.line() + " line)"
+                : "major (" + ctx.sourceVersion.line() + " to " + tv.line() + ")");
     }
 
     private void resolveJava() {
@@ -207,6 +217,19 @@ public final class InstallUpgrader {
             jr = JavaRuntime.at(o.javaHome);
             if (jr == null) {
                 throw new IllegalArgumentException("--java-home " + o.javaHome + " is not a Java installation");
+            }
+        } else if (ctx.minor()) {
+            // A patch release runs on the Java the installation already uses: check against that one, or leave the
+            // JVM options alone when it is not known here.
+            Path j = ctx.source.javaHome;
+            jr = j != null && java.nio.file.Files.isDirectory(j) ? JavaRuntime.at(j) : null;
+            if (jr == null) {
+                ctx.keepJvmOptions = true;
+                ctx.add(Rules.JAVA_VERSION.finding(Severity.INFO).message("JVM options were left as they are: the "
+                        + "Java runtime of the installation is not known here (pass --java-home to check them "
+                        + "against a specific Java)").build());
+                report.meta("Target Java", "unchanged (not checked)");
+                return;
             }
         } else {
             JavaRuntime cur = JavaRuntime.current();
@@ -362,6 +385,30 @@ public final class InstallUpgrader {
                         "") + "): " + b[1]).build());
             }
         }
+        // Changes made in patch releases of each line (the first version per line is listed).
+        String[][] patchReleases = {
+            {"9.0.49,10.0.8,10.1.0-M2", "HTTP/2 overhead protection is stricter (overheadCountFactor 10): clients "
+                    + "that send many small or empty frames may be disconnected"},
+            {"9.0.68,10.1.1,11.0.0-M1", "requests with a malformed Content-Length header are always rejected (400)"},
+            {"9.0.71,10.1.5,11.0.0-M2", "AccessLogValve writes UTF-8 unless an encoding is set (was the platform "
+                    + "encoding)"},
+            {"9.0.74,10.1.8,11.0.0-M5", "new installations set maxParameterCount=\"1000\" in server.xml; connectors "
+                    + "without the attribute keep the code default"},
+            {"9.0.76,10.1.10,11.0.0-M7", "HttpHeaderSecurityFilter no longer sends X-XSS-Protection by default"},
+            {"9.0.90,10.0.0-M1", "request and response objects are discarded after each request (discardFacades="
+                    + "true): code that keeps them beyond the request gets NullPointerException"},
+            {"9.0.94,10.1.29,11.0.0-M25", "log handlers without an explicit level now publish every level, so "
+                    + "loggers set to FINE/FINEST produce output"},
+            {"9.0.98,10.1.34,11.0.2", "the default servlet rejects range requests with overlapping ranges (416)"},
+            {"9.0.110,10.1.46,11.0.12", "strong ETags (useStrongETags) are SHA-256 based; caches see new ETags once"}};
+        for (String[] b : patchReleases) {
+            Since since = Since.of(b[0].split(","));
+            if (ctx.crossed(since)) {
+                ctx.add(Rules.BEHAVIOUR.finding(Severity.INFO).message("Behaviour change ("
+                        + since.versionFor(ctx.targetVersion).replaceAll("-M\\d+", "") + "): " + b[1]).build());
+            }
+        }
+        io.github.tomcatupgrader.security.SecurityFindings.report(ctx, ctx.sourceVersion, ctx.targetVersion, null);
     }
 
     // ------------------------------------------------------------------ scripts and services

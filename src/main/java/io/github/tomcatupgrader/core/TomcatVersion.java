@@ -11,7 +11,7 @@ import java.util.regex.Pattern;
 public final class TomcatVersion implements Comparable<TomcatVersion> {
 
     private static final Pattern PATTERN =
-            Pattern.compile("^(\\d+)\\.(\\d+)(?:\\.(\\d+))?(?:\\.\\d+)?(?:-M(\\d+))?$");
+            Pattern.compile("^(\\d+)\\.(\\d+)(?:\\.(\\d+))?(?:\\.\\d+)?(?:[.-]M(\\d+))?$");
 
     private final int major;
     private final int minor;

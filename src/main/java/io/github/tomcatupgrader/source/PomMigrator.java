@@ -137,8 +137,7 @@ public final class PomMigrator {
         String line = Libraries.tomcatLineForSpringBoot(v);
         String wanted = Libraries.springBootForTomcat(ctx.targetVersion.line());
         if (line != null && line.equals(ctx.targetVersion.line())) {
-            finding(Rules.SRC_SPRING_BOOT, Severity.INFO, versionEl, "Spring Boot " + v + " already uses Tomcat "
-                    + line, false);
+            pinTomcatVersion(d, v);
             return;
         }
         if (ctx.options.springBootVersion != null && versionEl != null) {
@@ -154,6 +153,42 @@ public final class PomMigrator {
         }
     }
 
+    /**
+     * Spring Boot manages the embedded Tomcat through the tomcat.version property; overriding it picks up newer patch
+     * releases (and their security fixes) without changing Spring Boot.
+     */
+    private void pinTomcatVersion(XmlDocument d, String bootVersion) {
+        XmlElement project = d.root();
+        XmlElement props = project.child("properties");
+        String target = ctx.targetVersion.toString();
+        XmlElement existing = props == null ? null : props.child("tomcat.version");
+        if (existing != null) {
+            String old = existing.text().trim();
+            if (!old.equals(target) && io.github.tomcatupgrader.core.TomcatVersion.isValid(old)
+                    && io.github.tomcatupgrader.core.TomcatVersion.parse(old).compareTo(ctx.targetVersion) < 0) {
+                d.setText(existing, target);
+                finding(Rules.SRC_SPRING_BOOT, Severity.INFO, existing, "tomcat.version " + old + " -> " + target
+                        + " (embedded Tomcat of Spring Boot " + bootVersion + ")", true);
+            }
+            return;
+        }
+        String xml = "<tomcat.version>" + target + "</tomcat.version>";
+        if (props != null) {
+            d.appendChild(props, xml);
+        } else {
+            XmlElement parent = project.child("parent");
+            String block = "<properties>\n\t" + xml + "\n</properties>";
+            if (parent != null) {
+                d.insertAfter(parent, block);
+            } else {
+                d.prependChild(project, block);
+            }
+        }
+        finding(Rules.SRC_SPRING_BOOT, Severity.INFO, project, "Spring Boot " + bootVersion + " already uses Tomcat "
+                + ctx.targetVersion.line() + "; set tomcat.version=" + target + " to run the embedded Tomcat at that "
+                + "patch level (remove the property when you upgrade Spring Boot)", true);
+    }
+
     private void plugins(XmlDocument d, XmlElement project, int required) {
         for (XmlElement p : project.descendants("plugin")) {
             String g = p.childText("groupId");
@@ -162,7 +197,7 @@ public final class PomMigrator {
                 continue;
             }
             String v = resolveProp(project, p.childText("version"));
-            if (a.equals("maven-war-plugin") && v != null && compare(v, "3.3.2") < 0) {
+            if (a.equals("maven-war-plugin") && v != null && compare(v, "3.3.2") < 0 && !ctx.minor()) {
                 d.setText(p.child("version"), "3.4.0");
                 finding(Rules.SRC_PLUGIN, Severity.INFO, p, "maven-war-plugin " + v + " -> 3.4.0 (older versions "
                         + "fail on Java 16+)", true);

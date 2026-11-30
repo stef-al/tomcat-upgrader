@@ -147,7 +147,7 @@ public final class SourceMigrator {
         }
         Log.step("Converting sources and resources");
         new SourceTextMigrator(ctx).migrate(work);
-        if (springBoot) {
+        if (springBoot && !ctx.minor()) {
             ctx.add(Rules.SRC_OPENREWRITE.finding(Severity.WARNING).message("Spring Boot projects need more than a "
                     + "namespace change (Spring Framework 6/7 API changes, configuration properties); re-run with "
                     + "--engine openrewrite to apply " + OpenRewrite.springBootRecipe(ctx.targetVersion)).build());

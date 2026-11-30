@@ -351,6 +351,14 @@ public final class WebappMigrator {
         Options.AppsMode mode = ctx.options.appsMode;
         if (mode == Options.AppsMode.SKIP) {
             sum.action = "skipped (--apps skip)";
+        } else if (a.external && !convert) {
+            // nothing to convert: the application stays where it is and the descriptor keeps pointing to it
+            sum.action = "kept in place (no conversion needed)";
+            sum.output = a.src.toString();
+            ctx.add(Rules.APP_EXTERNAL.finding(Severity.INFO).file(label).message("docBase is outside the installation "
+                    + "and needs no conversion; the new instance uses it where it is").build());
+            ctx.report.addApp(sum);
+            return false;
         } else if (mode == Options.AppsMode.COPY || !convert) {
             if (!ctx.options.dryRun) {
                 copy(a.src, dest);

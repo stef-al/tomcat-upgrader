@@ -35,6 +35,19 @@ public final class Rules {
     public static final String WHICH = "https://tomcat.apache.org/whichversion.html";
     public static final String JEP_GC_LOG = "https://openjdk.org/jeps/158";
 
+    // ------------------------------------------------------------------ security
+
+    public static final String SEC9 = "https://tomcat.apache.org/security-9.html";
+    public static final String SEC10 = "https://tomcat.apache.org/security-10.html";
+    public static final String SEC11 = "https://tomcat.apache.org/security-11.html";
+
+    public static final Rule SECURITY_FIXED = new Rule("X801", "Vulnerabilities fixed by the upgrade",
+            Category.SECURITY, Since.always(), "Published vulnerabilities that affect the current version and are "
+                    + "fixed in the target version.", SEC9, SEC10, SEC11);
+    public static final Rule SECURITY_OPEN = new Rule("X802", "Known vulnerabilities in the target version",
+            Category.SECURITY, Since.always(), "Published vulnerabilities that still affect the target version: "
+                    + "fixed in a later release, or not fixed in any release yet.", SEC9, SEC10, SEC11);
+
     // ------------------------------------------------------------------ general / Java
 
     public static final Rule JAVA_VERSION = new Rule("J001", "Target Tomcat needs a newer Java", Category.JAVA,
@@ -146,6 +159,30 @@ public final class Rules {
     public static final Rule TCNATIVE = new Rule("C146", "Minimum Tomcat Native version raised", Category.CONFIG,
             Since.of("9.0.114", "10.1.51", "11.0.16"), "Tomcat Native 1.3.4+ or 2.0.12+ is required.", MIG9, MIG101,
             MIG11);
+    // within-line (patch release) changes
+    public static final Rule PART_LIMITS = new Rule("C149", "Multipart part limits", Category.CONFIG,
+            Since.of("9.0.106", "10.1.42", "11.0.8"), "Connector maxPartCount (default 10, raised to 50 in 9.0.107, "
+                    + "10.1.43 and 11.0.9) and maxPartHeaderSize (default 512 bytes) reject larger multipart requests.",
+            "https://tomcat.apache.org/tomcat-9.0-doc/config/http.html");
+    public static final Rule STRICT_SNI = new Rule("C150", "strictSni enabled by default", Category.CONFIG,
+            Since.of("9.0.113", "10.1.50", "11.0.15"), "Requests whose TLS SNI host and HTTP Host header select "
+                    + "different SSLHostConfig elements are rejected.", HTTP11);
+    public static final Rule CIPHER_ALIASES = new Rule("C151", "Obsolete OpenSSL cipher aliases", Category.CONFIG,
+            Since.of("9.0.116", "10.1.53", "11.0.19"), "SSLv3, EXPORT, EXPORT40, EXPORT56, KRB5, kFZA, aFZA, eFZA and "
+                    + "FZA are no longer accepted in the ciphers attribute.", HTTP11);
+    public static final Rule TRAILER_UNLIMITED = new Rule("C152", "maxTrailerSize=-1 no longer allowed",
+            Category.CONFIG, Since.of("9.0.91", "10.1.26", "11.0.0-M22"), "Trailer headers always have a size limit.",
+            HTTP11);
+    public static final Rule PROXY_ERROR_REDIRECT = new Rule("C153", "ProxyErrorReportValve useRedirect default",
+            Category.CONFIG, Since.of("9.0.119", "10.1.56", "11.0.23"), "The valve now proxies the error page instead "
+                    + "of redirecting to it unless useRedirect=\"true\".", "https://tomcat.apache.org/tomcat-11.0-doc/config/valve.html");
+    public static final Rule ENCRYPT_ALGORITHM = new Rule("C154", "EncryptInterceptor default algorithm",
+            Category.CONFIG, Since.of("9.0.121", "10.1.58", "11.0.25"), "The default encryptionAlgorithm changed to "
+                    + "AES/GCM/NoPadding; nodes with different defaults cannot read each other's messages.", MIG9, MIG101,
+            MIG11);
+    public static final Rule UDS_CHECKS = new Rule("C155", "Unix domain socket directory checks", Category.CONFIG,
+            Since.of("9.0.121", "10.1.58", "11.0.25"), "Tomcat checks the permissions of the directory that holds the "
+                    + "socket (unixDomainSocketParentPermissions/-Owner).", HTTP11);
     public static final Rule DBCP1_NAMES = new Rule("C147", "Commons DBCP 1 pool attribute names", Category.CONFIG,
             Since.always(), "Tomcat's default connection pool is Commons DBCP 2 (since Tomcat 8.0): maxActive, maxWait "
                     + "and removeAbandoned are ignored, the pool runs with its defaults (8 connections, unlimited "

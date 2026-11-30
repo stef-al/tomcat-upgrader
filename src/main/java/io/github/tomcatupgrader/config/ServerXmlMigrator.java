@@ -9,6 +9,7 @@ import io.github.tomcatupgrader.bytecode.Namespaces;
 import io.github.tomcatupgrader.core.Finding;
 import io.github.tomcatupgrader.core.Finding.Severity;
 import io.github.tomcatupgrader.core.MigrationContext;
+import io.github.tomcatupgrader.core.Since;
 import io.github.tomcatupgrader.rules.KnowledgeBase;
 import io.github.tomcatupgrader.rules.Rule;
 import io.github.tomcatupgrader.rules.Rules;
@@ -462,6 +463,66 @@ public final class ServerXmlMigrator {
                 applyPending(doc, c, p);
             }
         }
+        patchReleaseChanges(doc, c);
+    }
+
+    /** Behaviour changes made within release lines (they matter for minor and major upgrades alike). */
+    private void patchReleaseChanges(XmlDocument doc, XmlElement c) {
+        if (ctx.crossed(Rules.PART_LIMITS.since()) && !c.hasAttr("maxPartCount")) {
+            boolean fifty = Since.of("9.0.107", "10.1.43", "11.0.9").in(ctx.targetVersion);
+            finding(Rules.PART_LIMITS, Severity.WARNING, c, "Multipart requests are now limited to "
+                    + (fifty ? 50 : 10) + " parts (maxPartCount)" + (c.hasAttr("maxPartHeaderSize") ? ""
+                            : " and 512-byte part headers (maxPartHeaderSize)") + "; larger uploads are rejected. Set "
+                    + "these attributes on this Connector if your applications need more", false, null);
+        }
+        if (ctx.crossed(Rules.STRICT_SNI.since()) && !c.hasAttr("strictSni")) {
+            int hosts = c.children("SSLHostConfig").size();
+            if (hosts > 1) {
+                finding(Rules.STRICT_SNI, Severity.WARNING, c, "This connector has " + hosts + " SSLHostConfig "
+                        + "elements: requests whose SNI and Host header select different ones are now rejected "
+                        + "(strictSni=\"true\"). Set strictSni=\"false\" if clients rely on that", false, null);
+            }
+        }
+        if (ctx.inTarget(Rules.CIPHER_ALIASES.since())) {
+            List<XmlElement> targets = new ArrayList<>(c.children("SSLHostConfig"));
+            targets.add(c);
+            for (XmlElement t : targets) {
+                for (String a : new String[] {"ciphers", "SSLCipherSuite"}) {
+                    String v = t.attr(a);
+                    if (v == null) {
+                        continue;
+                    }
+                    String cleaned = withoutObsoleteCipherAliases(v);
+                    if (!cleaned.equals(v)) {
+                        doc.setAttr(t, a, cleaned);
+                        finding(Rules.CIPHER_ALIASES, Severity.WARNING, t, "Removed obsolete cipher aliases from " + a
+                                + ": \"" + v + "\" -> \"" + cleaned + "\"", true, null);
+                    }
+                }
+            }
+        }
+        if (ctx.inTarget(Rules.TRAILER_UNLIMITED.since()) && "-1".equals(c.attr("maxTrailerSize", "").trim())) {
+            finding(Rules.TRAILER_UNLIMITED, Severity.WARNING, c, "maxTrailerSize=\"-1\" (unlimited) is no longer "
+                    + "accepted; set a positive limit in bytes", false, null);
+        }
+        if (ctx.crossed(Rules.UDS_CHECKS.since()) && c.hasAttr("unixDomainSocketPath")) {
+            finding(Rules.UDS_CHECKS, Severity.INFO, c, "Tomcat now checks the permissions of the directory holding "
+                    + c.attr("unixDomainSocketPath") + "; see unixDomainSocketParentPermissions", false, null);
+        }
+    }
+
+    private static final java.util.regex.Pattern OBSOLETE_ALIAS = java.util.regex.Pattern.compile(
+            "^[!+-]?(SSLv3|EXPORT|EXPORT40|EXPORT56|KRB5|kFZA|aFZA|eFZA|FZA)$");
+
+    static String withoutObsoleteCipherAliases(String ciphers) {
+        String sep = ciphers.contains(":") ? ":" : ",";
+        List<String> keep = new ArrayList<>();
+        for (String t : ciphers.split("[:,]")) {
+            if (!OBSOLETE_ALIAS.matcher(t.trim()).matches()) {
+                keep.add(t.trim());
+            }
+        }
+        return String.join(sep, keep);
     }
 
     private void applyPending(XmlDocument doc, XmlElement e, MigrationContext.PendingAttribute p) {
@@ -721,6 +782,18 @@ public final class ServerXmlMigrator {
 
     private void valve(XmlDocument doc, XmlElement v) {
         String cn = v.attr("className", "");
+        if (cn.endsWith(".ProxyErrorReportValve") && ctx.crossed(Rules.PROXY_ERROR_REDIRECT.since())
+                && !v.hasAttr("useRedirect")) {
+            if (ctx.options.preserveBehavior) {
+                doc.setAttr(v, "useRedirect", "true");
+                finding(Rules.PROXY_ERROR_REDIRECT, Severity.INFO, v, "Pinned useRedirect=\"true\" to keep "
+                        + "redirecting to error pages (--preserve-behavior)", true, null);
+            } else {
+                finding(Rules.PROXY_ERROR_REDIRECT, Severity.WARNING, v, "Error pages are now fetched and proxied "
+                        + "instead of redirected to (useRedirect defaults to false); set useRedirect=\"true\" for the "
+                        + "old behaviour", false, null);
+            }
+        }
         if (cn.endsWith("AccessLogValve")) {
             String pattern = v.attr("pattern");
             if (pattern != null && ctx.crossed(Rules.ACCESSLOG_D.since()) && pattern.matches(".*(?<!\\})%D.*")) {
@@ -808,6 +881,12 @@ public final class ServerXmlMigrator {
                 && ctx.crossed(Rules.ENCRYPT_INTERCEPTOR.since())) {
             finding(Rules.ENCRYPT_INTERCEPTOR, Severity.WARNING, e, "EncryptInterceptor wire format changed: stop all "
                     + "cluster nodes and start them on the new version together", false, null);
+        }
+        if (cn.equals("org.apache.catalina.tribes.group.interceptors.EncryptInterceptor")
+                && ctx.crossed(Rules.ENCRYPT_ALGORITHM.since()) && !e.hasAttr("encryptionAlgorithm")) {
+            finding(Rules.ENCRYPT_ALGORITHM, Severity.WARNING, e, "The default encryptionAlgorithm is now "
+                    + "AES/GCM/NoPadding (was AES/CBC/PKCS5Padding): every node must run a release with the same "
+                    + "default, or set encryptionAlgorithm explicitly on all nodes", false, null);
         }
         if (!ctx.inTarget(Rules.TRIBES_BIO.since()) || !cn.startsWith("org.apache.catalina.tribes.transport.bio.")) {
             return;

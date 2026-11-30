@@ -258,9 +258,11 @@ public final class AppAnalyzer {
         }
         if (!internal.isEmpty()) {
             sum.internalApiUses += internal.size();
-            ctx.add(Rules.APP_INTERNAL_API.finding(Severity.WARNING).file(label).message("References " + internal.size()
-                    + " Tomcat internal class(es); internal APIs change between major versions - test these code "
-                    + "paths").detail(describe(internal)).build());
+            ctx.add(Rules.APP_INTERNAL_API.finding(ctx.minor() ? Severity.INFO : Severity.WARNING).file(label)
+                    .message("References " + internal.size() + " Tomcat internal class(es); internal APIs "
+                            + (ctx.minor() ? "rarely change within a release line, but test these code paths"
+                                    : "change between major versions - test these code paths"))
+                    .detail(describe(internal)).build());
             risk++;
         }
         return risk;

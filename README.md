@@ -1,14 +1,18 @@
 # tomcat-upgrader
 
-A single-jar command-line tool that moves applications from Apache Tomcat 9.0 to 10.1 or 11.0 (and from 10.1 to
-11.0). It upgrades the whole stack: the Tomcat installation with its configuration and customizations, the deployed
+A single-jar command-line tool that upgrades Apache Tomcat 9.0, 10.1 and 11.0:
+
+- **major upgrades** to a newer line (9.0 to 10.1 or 11.0, 10.1 to 11.0), including the `javax` to `jakarta` move;
+- **minor upgrades** to a newer patch release of the same line (for example 9.0.85 to 9.0.124 or 10.1.20 to 10.1.62),
+  with the behaviour changes made in patch releases and the security fixes you gain.
+
+It upgrades the whole stack: the Tomcat installation with its configuration and customizations, the deployed
 applications and libraries, application source code, Spring Boot executables and container images.
 
-> **Status:** under active development. Cross-line upgrades (9.0 to 10.1/11.0, 10.1 to 11.0) pass the end-to-end
-> suite in `src/test/e2e` against Tomcat 9.0, 10.1 and 11.0 distributions: tarball, separate `CATALINA_BASE`,
-> Debian package layout, Windows service, containers, source projects and Spring Boot jars. Minor (patch-level)
-> upgrades, unit tests and full documentation are being added. The jar has been built with `build.sh`; the Maven
-> build is provided but has not been run yet.
+> **Status:** under active development. Major and minor upgrades pass the end-to-end suite in `src/test/e2e`
+> (119 checks) against Tomcat 9.0, 10.1 and 11.0 distributions: tarball, separate `CATALINA_BASE`, Debian package
+> layout, Windows service, containers, source projects and Spring Boot jars. Unit tests and full documentation are
+> being added. The jar has been built with `build.sh`; the Maven build is provided but has not been run yet.
 
 ## What it does
 
@@ -43,6 +47,7 @@ mvn package         # or with Maven: target/tomcat-upgrader-1.0.0-all.jar (not y
 
 ```
 java -jar tomcat-upgrader-1.0.0-all.jar analyze --source /opt/tomcat9 --target 11.0
+java -jar tomcat-upgrader-1.0.0-all.jar migrate --source /opt/tomcat9 --output /opt/tomcat9-new --target patch
 java -jar tomcat-upgrader-1.0.0-all.jar migrate --source /opt/tomcat9 --output /opt/tomcat11 \
      --target 11.0 --java-home /usr/lib/jvm/java-21-openjdk --verify
 java -jar tomcat-upgrader-1.0.0-all.jar help

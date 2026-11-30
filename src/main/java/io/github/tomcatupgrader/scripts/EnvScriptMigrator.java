@@ -205,6 +205,9 @@ public final class EnvScriptMigrator {
                 }
                 break;
             case "JAVA_ENDORSED_DIRS":
+                if (ctx.keepJvmOptions || (ctx.targetJava != null && ctx.targetJava.feature() < 9)) {
+                    break; // still supported on Java 8
+                }
                 List<String> endorsedJars = jarsIn(sourcePath(inner));
                 ctx.add(Rules.ENDORSED.finding(endorsedJars.isEmpty() ? Severity.INFO : Severity.WARNING)
                         .file(fileLabel).line(lineNo).fixed(true)

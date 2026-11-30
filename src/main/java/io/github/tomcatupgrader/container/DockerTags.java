@@ -35,6 +35,16 @@ public final class DockerTags {
         public String note;
     }
 
+    /** Java feature version of an official tomcat image tag (jdk21, jre8 ...), or 0 when the tag does not say. */
+    public static int javaOf(String image) {
+        Matcher m = IMAGE.matcher(image);
+        if (!m.matches() || m.group("tag") == null) {
+            return 0;
+        }
+        Matcher t = TAG.matcher(m.group("tag"));
+        return t.matches() && t.group("jv") != null ? Integer.parseInt(t.group("jv")) : 0;
+    }
+
     public static boolean isOfficialTomcat(String image) {
         Matcher m = IMAGE.matcher(image);
         if (!m.matches()) {

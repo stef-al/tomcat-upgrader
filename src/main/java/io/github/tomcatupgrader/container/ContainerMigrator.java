@@ -83,9 +83,15 @@ public final class ContainerMigrator {
                 String image = fm.group(2);
                 String resolved = substitute(image, args);
                 DockerTags.Mapping map = DockerTags.map(resolved, ctx.targetVersion, dockerJava());
+                imageJava = map != null && map.newJava > 0 ? map.newJava : DockerTags.javaOf(resolved);
                 if (map != null) {
                     official = true;
                     sourceVersion = DockerTags.versionOf(resolved, latest9);
+                    if (sourceVersion != null && resolved.matches(".*:\\d+\\.\\d+\\.\\d+.*")
+                            && sourceVersion.compareTo(ctx.targetVersion) < 0) {
+                        io.github.tomcatupgrader.security.SecurityFindings.report(ctx, sourceVersion,
+                                ctx.targetVersion, rel);
+                    }
                     if (!image.contains("$")) {
                         line = fm.group(1) + map.newImage + fm.group(3);
                     } else {
@@ -136,6 +142,9 @@ public final class ContainerMigrator {
             ctx.report.meta("Base image", "not the official tomcat image");
         }
     }
+
+    /** Java of the image whose instructions or manifest are being processed (0 = unknown). */
+    private int imageJava;
 
     private int dockerJava() {
         return ctx.options.dockerJava == null ? 0 : ctx.options.dockerJava;
@@ -230,7 +239,7 @@ public final class ContainerMigrator {
 
     private String migrateOptions(String opts, String file, int line) {
         List<String> tokens = JvmOptionMigrator.tokenize(opts);
-        List<String> out = new JvmOptionMigrator(ctx).migrate(tokens, file, line);
+        List<String> out = new JvmOptionMigrator(ctx, imageJava).migrate(tokens, file, line);
         if (!out.equals(tokens)) {
             ctx.add(Rules.DOCKER_ENV.finding(Severity.INFO).file(file).line(line).fixed(true)
                     .message("JVM options updated").detail(String.join(" ", tokens) + "\n-> " + String.join(" ", out))
@@ -382,9 +391,13 @@ public final class ContainerMigrator {
                 ctx.add(Rules.K8S.finding(Severity.WARNING).file(label).line(i + 1).message("Templated image reference; "
                         + "set the tomcat tag in the chart values" + hint).build());
             }
+            if (l.trim().equals("---")) {
+                imageJava = 0;
+            }
             Matcher im = YAML_IMAGE.matcher(l);
             if (im.matches() && !l.contains("{{")) {
                 DockerTags.Mapping map = DockerTags.map(im.group(2), ctx.targetVersion, dockerJava());
+                imageJava = map != null && map.newJava > 0 ? map.newJava : DockerTags.javaOf(im.group(2));
                 if (map != null) {
                     l = im.group(1) + map.newImage + im.group(3);
                     ctx.add(Rules.K8S.finding(Severity.INFO).file(label).line(i + 1).fixed(true).message("image "

@@ -62,6 +62,14 @@ public final class MigrationContext {
         return !sourceVersion.isJakarta() && targetVersion.isJakarta();
     }
 
+    /** Whether source and target are releases of the same line, e.g. 9.0.85 to 9.0.124 (a minor upgrade). */
+    public boolean minor() {
+        return sourceVersion != null && targetVersion != null && sourceVersion.line().equals(targetVersion.line());
+    }
+
+    /** JVM -X/-XX options are left as they are: a minor upgrade that does not know which Java will run it. */
+    public boolean keepJvmOptions;
+
     public void add(Finding f) {
         report.add(f);
     }

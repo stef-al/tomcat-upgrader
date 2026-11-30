@@ -17,7 +17,8 @@ public final class Finding {
     }
 
     public enum Category {
-        JAVA, CONFIG, SCRIPT, JVM, LIBRARY, APPLICATION, SOURCE, SPRING_BOOT, CONTAINER, SERVICE, VERIFY, GENERAL
+        SECURITY, JAVA, CONFIG, SCRIPT, JVM, LIBRARY, APPLICATION, SOURCE, SPRING_BOOT, CONTAINER, SERVICE, VERIFY,
+        GENERAL
     }
 
     private final String ruleId;

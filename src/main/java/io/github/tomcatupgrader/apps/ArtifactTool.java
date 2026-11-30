@@ -47,13 +47,21 @@ public final class ArtifactTool {
             return;
         }
         AppConverter c = new AppConverter(ctx);
-        boolean changed = c.convert(in, out);
+        boolean changed = false;
+        if (ctx.toJakarta()) {
+            changed = c.convert(in, out);
+        } else if (java.nio.file.Files.isDirectory(in)) {
+            io.github.tomcatupgrader.util.FileUtil.copyTree(in, out);
+        } else {
+            io.github.tomcatupgrader.util.FileUtil.copyFile(in, out);
+        }
         int descriptors = 0;
         if (!FileUtil.fileName(in).endsWith(".jar")) {
             descriptors = c.migrateDescriptors(out, FileUtil.fileName(out));
         }
         s.output = out.toString();
-        s.action = (changed ? "converted to jakarta" : "copied (nothing to convert)")
+        s.action = (changed ? "converted to jakarta" : ctx.toJakarta() ? "copied (nothing to convert)"
+                : "copied (no conversion for Tomcat " + ctx.targetVersion.line() + ")")
                 + (descriptors > 0 ? ", " + descriptors + " descriptor(s) migrated" : "");
         ctx.add(Rules.APP_CONVERTED.finding(Severity.INFO).file(s.name).fixed(true).message(s.action + " -> " + out)
                 .build());

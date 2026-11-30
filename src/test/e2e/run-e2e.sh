@@ -244,17 +244,26 @@ fi
 
 if want minor9 && [ -n "${TC9_NEW_HOME:-}" ]; then
     CURRENT=minor9
-    echo "== $CURRENT: Tomcat 9 patch upgrade"
+    echo "== $CURRENT: Tomcat 9 patch upgrade (--target-home of a newer 9.0.x)"
     O="$OUT/$CURRENT"
-    tcu migrate --source "$FX/tc9-tarball" --output "$O" --target-home "$TC9_NEW_HOME" --verify $PROBES
+    # no --java-home: the installation keeps its Java 8 (setenv.sh), so JVM options must stay valid for Java 8
+    tcu migrate --source "$FX/tc9-tarball" --output "$O" --target-home "$TC9_NEW_HOME" --verify \
+        --probe /legacy-shop/hello --probe /legacy-shop/codec --probe /external/ping --probe /static-site/css/site.css
     R="$O/upgrade-report/migration-report.md"
     check "minor upgrade detected" has "$R" "Upgrade type | minor"
-    check "applications copied, not converted" zip_has "$O/webapps/legacy-shop.war" "WEB-INF/web.xml" \
-        "xmlns.jcp.org"
-    check "server.xml keeps the APR connector settings" has "$O/conf/server.xml" "SSLCertificateFile"
-    check "setenv.sh JVM options untouched without --java-home" has "$O/bin/setenv.sh" "UseConcMarkSweepGC"
+    check "migrated instance started" has "$R" "Migrated instance started"
+    for p in /legacy-shop/hello /legacy-shop/codec /external/ping /static-site/css/site.css; do
+        check "GET $p -> 200" has "$R" "GET $p -> HTTP 200"
+    done
+    check "applications copied, not converted" zip_has "$O/webapps/legacy-shop.war" "WEB-INF/web.xml" "xmlns.jcp.org"
+    check "custom valve not converted" sh -c "unzip -l '$O/lib/custom-valve.jar' | grep -q HeaderValve && ! grep -q 'Converted custom-valve' '$R'"
+    check "external application kept in place" has "$O/conf/Catalina/localhost/external.xml" "$FX/external-apps/external.war"
+    check "server.xml keeps the APR connector" has "$O/conf/server.xml" "Http11AprProtocol"
+    check "setenv.sh keeps Java 8 GC options" has "$O/bin/setenv.sh" "UseConcMarkSweepGC"
+    check "setenv.sh keeps -Xloggc (no -Xlog on Java 8)" has "$O/bin/setenv.sh" "Xloggc:"
     check "catalina.properties customizations kept" has "$O/conf/catalina.properties" "app.env=prod"
     check "security fixes listed" has "$R" "CVE-"
+    check "nothing converted to jakarta" lacks "$O/conf/context.xml" "jakarta."
 fi
 
 if want minor101 && [ -n "${TC101_NEW_HOME:-}" ]; then
@@ -264,10 +273,15 @@ if want minor101 && [ -n "${TC101_NEW_HOME:-}" ]; then
     tcu migrate --source "$FX/tc101-home" --source-base "$FX/tc101-base" --output "$O" --target-home "$TC101_NEW_HOME" \
         --java-home "$TARGET_JAVA" --verify --probe /modern-api/status
     R="$O/upgrade-report/migration-report.md"
+    check "exit code 0" rc_is 0
     check "minor upgrade detected" has "$R" "Upgrade type | minor"
     check "migrated instance started" has "$R" "Migrated instance started"
     check "GET /modern-api/status -> 200" has "$R" "GET /modern-api/status -> HTTP 200"
     check "header validation attributes kept (still supported in 10.1)" has "$O/conf/server.xml" "rejectIllegalHeader"
+    check "catalina.policy kept (SecurityManager still exists in 10.1)" exists "$O/conf/catalina.policy"
+    check "security fixes listed" has "$R" "X801"
+    tcu analyze --source "$FX/tc101-home" --source-base "$FX/tc101-base" --target patch --report-dir "$O-analyze"
+    check "analyze --target patch picks the newest 10.1" has "$O-analyze/migration-report.md" "Upgrade type | minor"
 fi
 
 echo

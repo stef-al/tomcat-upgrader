@@ -138,9 +138,13 @@ public final class Main {
     private static MigrationContext standaloneContext(Options o, Report report, String defaultTarget) {
         MigrationContext ctx = new MigrationContext(o, report);
         Distribution d = new Distribution(o.cacheDir, o.mirror, true, true);
-        ctx.targetVersion = d.resolveVersion(o.targetVersion != null ? o.targetVersion : defaultTarget);
         ctx.sourceVersion = o.sourceVersion != null ? TomcatVersion.parse(o.sourceVersion)
                 : StockConfig.bundled().latest("9.0");
+        String wanted = o.targetVersion != null ? o.targetVersion : defaultTarget;
+        if (wanted.equalsIgnoreCase("patch") || wanted.equalsIgnoreCase("minor")) {
+            wanted = ctx.sourceVersion.line();
+        }
+        ctx.targetVersion = d.resolveVersion(wanted);
         if (o.javaHome != null) {
             ctx.targetJava = JavaRuntime.at(o.javaHome);
         }
@@ -487,7 +491,11 @@ public final class Main {
 
     static String usage() {
         return String.join("\n",
-                "tomcat-upgrader " + Version.VERSION + " - move applications from Tomcat 9.x to 10.1.x / 11.0.x",
+                "tomcat-upgrader " + Version.VERSION + " - upgrade Tomcat 9.0/10.1/11.0: to a newer line (major) or",
+                "                         to a newer patch release of the same line (minor)",
+                "",
+                "Targets: --target 11.0 (newest 11.0.x), 11.0.29 (exact), 10.1, or patch (newest release of the",
+                "         installation's own line, e.g. 9.0.85 -> 9.0.124)",
                 "",
                 "Installation:",
                 "  analyze  --source DIR [--target 11.0] [--java-home JDK]        report only, writes nothing",

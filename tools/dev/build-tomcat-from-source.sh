@@ -66,7 +66,7 @@ mkjar "$OUT/lib/catalina.jar" $(ls -d org/apache/catalina/* | grep -vE "catalina
 cp $J/eclipse-jdt-core-3.32.0.jar "$OUT/lib/ecj-4.26.jar"
 # bootstrap.jar
 B=$W/boot; mkdir -p $B
-(cd $W/classes && cp --parents org/apache/catalina/startup/Bootstrap*.class org/apache/catalina/startup/CatalinaProperties*.class org/apache/catalina/startup/ClassLoaderFactory*.class org/apache/catalina/startup/Constants*.class org/apache/catalina/startup/SafeForkJoinWorkerThreadFactory*.class org/apache/catalina/startup/Tool*.class org/apache/tomcat/util/buf/UriUtil*.class $B/ && cp -r --parents org/apache/catalina/webresources/war $B/)
+(cd $W/classes && cp --parents org/apache/catalina/startup/Bootstrap*.class org/apache/catalina/startup/CatalinaProperties*.class org/apache/catalina/startup/ClassLoaderFactory*.class org/apache/catalina/startup/Constants*.class org/apache/catalina/startup/SafeForkJoinWorkerThreadFactory*.class org/apache/catalina/startup/Tool*.class org/apache/tomcat/util/buf/UriUtil*.class $(ls org/apache/catalina/security/SecurityClassLoad*.class 2>/dev/null) $B/ && cp -r --parents org/apache/catalina/webresources/war $B/)
 printf "Main-Class: org.apache.catalina.startup.Bootstrap\n" > $W/manifest.txt
 env -u JAVA_TOOL_OPTIONS -u _JAVA_OPTIONS jar cfm "$OUT/bin/bootstrap.jar" $W/manifest.txt -C $B org
 cp -r "$SRC/bin/." "$OUT/bin/"; chmod +x "$OUT"/bin/*.sh

@@ -34,6 +34,9 @@ public final class SourceTextMigrator {
     private static final Map<Pattern, String> FIXES = new LinkedHashMap<>();
     /** Removed APIs that need a developer: pattern -> explanation. */
     private static final Map<Pattern, String> MANUAL = new LinkedHashMap<>();
+    /** The Servlet 6.0 / Pages 3.1 removals start with Tomcat 10.1. */
+    private static final io.github.tomcatupgrader.core.Since SERVLET_6 = io.github.tomcatupgrader.core.Since.of(
+            "10.1.0-M1");
 
     static {
         FIXES.put(Pattern.compile("\\.encodeUrl\\("), ".encodeURL(");
@@ -122,7 +125,7 @@ public final class SourceTextMigrator {
         FileUtil.Text t = FileUtil.readText(target);
         String s = t.content;
         String out = ctx.toJakarta() ? Namespaces.convert(s, profile) : s;
-        if (ext.equals("java") || ext.equals("kt") || ext.equals("groovy")) {
+        if ((ext.equals("java") || ext.equals("kt") || ext.equals("groovy")) && SERVLET_6.in(ctx.targetVersion)) {
             out = fixes(out, rel);
         }
         if ((ext.equals("jsp") || ext.equals("jspx") || ext.equals("jspf") || ext.equals("tag"))
@@ -131,7 +134,9 @@ public final class SourceTextMigrator {
             out = m.replaceAll("jakarta.tags.$1");
         }
         if (name.equals("web.xml") || name.equals("web-fragment.xml")) {
-            out = webXmlSchema(out, rel);
+            if (ctx.toJakarta() || !ctx.minor()) {
+                out = webXmlSchema(out, rel);
+            }
             // the same rules as for deployed applications: removed filters, init-params, JAX-RPC ...
             out = new io.github.tomcatupgrader.config.WebXmlMigrator(ctx).applyRules(out, rel, false);
         }

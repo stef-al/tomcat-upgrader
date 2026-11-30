@@ -61,6 +61,21 @@ public final class Since {
         return false;
     }
 
+    /** The release that brought the change into the line of {@code v} (or the newest older line), for messages. */
+    public String versionFor(TomcatVersion v) {
+        TomcatVersion first = firstVersionPerLine.get(v.line());
+        if (first != null) {
+            return first.toString();
+        }
+        TomcatVersion best = null;
+        for (TomcatVersion f : firstVersionPerLine.values()) {
+            if (v.compareLine(f.line()) > 0 && (best == null || f.compareTo(best) > 0)) {
+                best = f;
+            }
+        }
+        return best == null ? display : best.toString();
+    }
+
     /** Whether upgrading from {@code source} to {@code target} crosses this change. */
     public boolean crossed(TomcatVersion source, TomcatVersion target) {
         return !in(source) && in(target);

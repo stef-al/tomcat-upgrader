@@ -102,6 +102,11 @@ public final class SpringBootJarTool {
         }
         TomcatVersion embedded = TomcatVersion.parse(info.embeddedTomcat);
         TomcatVersion target = ctx.targetVersion;
+        if (embedded.line().equals(target.line()) && embedded.compareTo(target) < 0) {
+            io.github.tomcatupgrader.security.SecurityFindings.report(ctx, embedded, target, label);
+        } else if (embedded.compareTo(target) >= 0) {
+            io.github.tomcatupgrader.security.SecurityFindings.report(ctx, embedded, embedded, label);
+        }
         String sbLine = Libraries.tomcatLineForSpringBoot(info.springBoot);
         if (!embedded.line().equals(target.line())) {
             ctx.add(Rules.APP_SPRING_BOOT.finding(Severity.ERROR).file(label).message("Embedded Tomcat " + embedded

@@ -34,8 +34,19 @@ public final class JvmOptionMigrator {
     private final boolean jdkKnown;
 
     public JvmOptionMigrator(MigrationContext ctx) {
+        this(ctx, 0);
+    }
+
+    /**
+     * @param javaFeature Java version the options will run on (e.g. the Java of a container image), or 0 to use the
+     *                    target Java of the context
+     */
+    public JvmOptionMigrator(MigrationContext ctx, int javaFeature) {
         this.ctx = ctx;
-        if (ctx.targetJava != null) {
+        if (javaFeature > 0) {
+            jdk = javaFeature;
+            jdkKnown = true;
+        } else if (ctx.targetJava != null) {
             jdk = ctx.targetJava.feature();
             jdkKnown = true;
         } else {
@@ -98,7 +109,7 @@ public final class JvmOptionMigrator {
                 out.add(raw);
                 continue;
             }
-            if (loggc && (t.equals("-verbose:gc") || t.equals("-verbosegc"))) {
+            if (loggc && !ctx.keepJvmOptions && jdk >= 9 && (t.equals("-verbose:gc") || t.equals("-verbosegc"))) {
                 // With -Xloggc the verbose output went to the GC log file; the new -Xlog setting covers it, while
                 // keeping -verbose:gc would add GC lines to catalina.out.
                 gcLegacy.add(t);
@@ -137,15 +148,20 @@ public final class JvmOptionMigrator {
                     continue;
                 }
             }
+            if (ctx.keepJvmOptions && t.startsWith("-X")) {
+                out.add(raw);
+                continue;
+            }
             JvmFlags.Flag f = JvmFlags.match(t);
-            if (f != null && f.action == JvmFlags.Action.GC_LOG) {
+            // Java 8 has no unified logging: the legacy GC flags are the right ones there.
+            if (f != null && f.action == JvmFlags.Action.GC_LOG && jdk >= 9) {
                 gcLegacy.add(t);
                 if (gcInsertAt < 0) {
                     gcInsertAt = out.size();
                 }
                 continue;
             }
-            if (f != null && f.affects(jdk)) {
+            if (f != null && f.action != JvmFlags.Action.GC_LOG && f.affects(jdk)) {
                 boolean breaks = (f.failsIn > 0 && jdk >= f.failsIn) || (f.ignoredIn > 0 && jdk >= f.ignoredIn);
                 if (f.action == JvmFlags.Action.REPLACE) {
                     String repl = replacement(f, t);

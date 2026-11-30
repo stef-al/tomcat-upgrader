@@ -108,6 +108,10 @@ public final class LibMigrator {
             ctx.add(Rules.CUSTOM_COMPONENT.finding(Severity.ERROR).file(where).message("Uses Tomcat classes that do not "
                     + "exist in " + ctx.targetVersion.line() + ": " + ArchiveScanner.summarize(missing, 6)
                     + "; rebuild this component against Tomcat " + ctx.targetVersion.line()).build());
+        } else if (!internal.isEmpty() && ctx.minor()) {
+            ctx.add(Rules.CUSTOM_COMPONENT.finding(Severity.INFO).file(where).message("Custom Tomcat component "
+                    + "(uses " + ArchiveScanner.summarize(internal, 4) + "); internal classes rarely change within "
+                    + "a release line, but test it on " + ctx.targetVersion).build());
         } else if (!internal.isEmpty()) {
             ctx.add(Rules.CUSTOM_COMPONENT.finding(Severity.WARNING).file(where).message("Custom Tomcat component "
                     + "(uses " + ArchiveScanner.summarize(internal, 4) + "); internal APIs are not binary compatible "

@@ -193,6 +193,8 @@ public final class ReportWriter {
 
     static String label(Finding.Category c) {
         switch (c) {
+            case SECURITY:
+                return "Security";
             case JAVA:
                 return "Java runtime";
             case CONFIG:

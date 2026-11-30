@@ -150,8 +150,9 @@ public final class DependencyMap {
             return "Struts " + v + " is javax-based; use Struts 7";
         }
         if (group.equals("org.apache.tomcat.maven")) {
-            return artifact + " is unmaintained and does not support Jakarta EE; run the WAR on a real Tomcat "
-                    + "(e.g. cargo-maven3-plugin or a container)";
+            return artifact + " is unmaintained" + (target.isJakarta() ? " and does not support Jakarta EE"
+                    : " and runs an old Tomcat") + "; run the WAR on a real Tomcat (e.g. cargo-maven3-plugin or a "
+                    + "container)";
         }
         return null;
     }
