@@ -114,11 +114,46 @@ public final class ConfMigrator {
                 continue;
             }
             Path dest = outConf.resolve(rel);
+            if (rel.startsWith("policy.d/") && ctx.inTarget(Rules.SECURITY_MANAGER.since())) {
+                // Debian builds catalina.policy from these fragments; without a SecurityManager they are unused.
+                ctx.add(Rules.SECURITY_MANAGER.finding(Severity.INFO).file("conf/" + rel).fixed(true)
+                        .message("Not carried over: Tomcat " + ctx.targetVersion.line() + " has no SecurityManager, "
+                                + "so security policy fragments are not used").build());
+                continue;
+            }
             if (rel.endsWith(".xml") && rel.split("/").length == 3 && isContextDescriptor(p)) {
                 FileUtil.Text pt = FileUtil.readText(p);
                 String migrated = new ServerXmlMigrator(ctx).migrate(pt.content, "conf/" + rel,
                         ServerXmlMigrator.Kind.CONTEXT);
                 write(dest, pt, mapDocBase(migrated, "conf/" + rel));
+                continue;
+            }
+            if (isPackageLayout() && rel.matches("policy\\.d/0[1-4][^/]*\\.policy")) {
+                // Fragments 01-04 belong to the package; the new package installs its own versions.
+                Path template = ctx.source.home.resolve("etc").resolve(rel);
+                boolean changed = Files.isRegularFile(template)
+                        && !FileUtil.read(template).replace("\r\n", "\n").equals(FileUtil.read(p).replace("\r\n", "\n"));
+                if (!changed) {
+                    ctx.add(Rules.CONF_MERGE.finding(Severity.INFO).file("conf/" + rel).message("Packaged policy "
+                            + "fragment left to the new package (local grants belong in policy.d/50local.policy)")
+                            .build());
+                    continue;
+                }
+                ctx.add(Rules.CONF_MERGE.finding(Severity.WARNING).file("conf/" + rel).message("You changed this "
+                        + "packaged policy fragment; it was copied, compare it with the new package's version").build());
+            }
+            if (isPackageLayout() && isText(rel) && !pathMap.isEmpty()) {
+                // Distribution package paths (/var/lib/tomcat9, /usr/share/tomcat9-admin ...) move with the package.
+                FileUtil.Text pt = FileUtil.readText(p);
+                String mapped = pt.content;
+                for (Map.Entry<String, String> e : pathMap.entrySet()) {
+                    mapped = mapped.replace(e.getKey(), e.getValue());
+                }
+                if (!mapped.equals(pt.content)) {
+                    ctx.add(Rules.ENV_FILE.finding(Severity.INFO).file("conf/" + rel).fixed(true)
+                            .message("Updated package paths for " + ctx.targetVersion.line()).build());
+                }
+                write(dest, pt, mapped);
                 continue;
             }
             if (!ctx.options.dryRun) {
@@ -217,9 +252,15 @@ public final class ConfMigrator {
         return d.render();
     }
 
+    private boolean isPackageLayout() {
+        return ctx.source != null && (ctx.source.layout == io.github.tomcatupgrader.discovery.TomcatInstallation.Layout.DEBIAN
+                || ctx.source.layout == io.github.tomcatupgrader.discovery.TomcatInstallation.Layout.RPM);
+    }
+
     private static boolean isText(String rel) {
         String l = rel.toLowerCase();
-        return l.endsWith(".xml") || l.endsWith(".properties") || l.endsWith(".conf") || l.endsWith(".config");
+        return l.endsWith(".xml") || l.endsWith(".properties") || l.endsWith(".conf") || l.endsWith(".config")
+                || l.endsWith(".policy");
     }
 
     private void write(Path p, String content) throws IOException {

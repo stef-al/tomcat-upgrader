@@ -1,16 +1,24 @@
 #!/bin/bash
-# Dev-only: builds a CATALINA_HOME for Tomcat <ver> from a source checkout with plain javac (no Ant, no downloads).
-# JDTCompiler is compiled from a copy whose JDT 3.33+ version constants are replaced by string literals so it builds
-# against the JDT 3.32 shipped by Ubuntu. Usage: build-tomcat11.sh <src-dir> <version> <out-dir>
+# Dev-only: builds a CATALINA_HOME for Tomcat 9.0, 10.1 or 11.0 from a source checkout with plain javac (no Ant, no
+# downloads). JDTCompiler is compiled from a copy whose newer JDT version constants are replaced by string literals so
+# it builds against the JDT 3.32 shipped by Ubuntu.
+# Usage: build-tomcat-from-source.sh <src-dir> <version> <out-dir>   (JDK 17+ javac on PATH or in JAVAC)
 set -euo pipefail
 SRC=$1; VER=$2; OUT=$3
 STUBS=$(cd "$(dirname "$0")/../data/stubs" && pwd)
-W=/tmp/tc11-build; rm -rf $W "$OUT"; mkdir -p $W/src $W/classes "$OUT"
+W=/tmp/tc-build-$VER; rm -rf $W "$OUT"; mkdir -p $W/src $W/classes "$OUT"
 J=/usr/share/java
 cp -r "$SRC/java/." $W/src/
 cp -r "$SRC/modules/jdbc-pool/src/main/java/." $W/src/
 rm -rf $W/src/org/apache/tomcat/buildutil $W/src/org/apache/tomcat/util/net/openssl/panama $W/src/org/apache/tomcat/util/openssl
+# JAX-RPC service-ref support needs jaxrpc/wsdl4j jars, which the normal build downloads; not needed for tests
+rm -rf $W/src/org/apache/naming/factory/webservices
 sed -i -E 's/CompilerOptions\.VERSION_(2[0-9])/"\1"/g' $W/src/org/apache/jasper/compiler/JDTCompiler.java
+case "$VER" in
+    9.*) RELEASE=8; NS=javax ;;
+    10.*) RELEASE=11; NS=jakarta ;;
+    *) RELEASE=17; NS=jakarta ;;
+esac
 mkdir -p $W/src/aQute/bnd/annotation/spi
 cp "$STUBS"/aQute/bnd/annotation/spi/*.java $W/src/aQute/bnd/annotation/spi/
 cp "$STUBS"/aQute/bnd/annotation/*.java $W/src/aQute/bnd/annotation/
@@ -18,7 +26,9 @@ BUILT=$(date -u "+%b %d %Y %H:%M:%S UTC"); ISO=$(date -u +%F)
 sed -i -e "s/@VERSION@/$VER/" -e "s/@VERSION_NUMBER@/$VER.0/" -e "s/@VERSION_BUILT@/$BUILT/" -e "s/@VERSION_BUILT_ISO@/$ISO/" $W/src/org/apache/catalina/util/ServerInfo.properties
 find $W/src -name '*.java' > $W/files.txt
 CP=$J/ant.jar:$J/eclipse-jdt-core-3.32.0.jar:/usr/share/tomcat-jakartaee-migration/lib/jakartaee-migration-shaded.jar
-env -u JAVA_TOOL_OPTIONS -u _JAVA_OPTIONS /usr/lib/jvm/java-17-openjdk-amd64/bin/javac -nowarn -proc:none -encoding UTF-8 --release 17 -cp $CP -d $W/classes @$W/files.txt 2>&1 | grep -E "error" | head -20 || true
+JAVAC=${JAVAC:-/usr/lib/jvm/java-17-openjdk-amd64/bin/javac}
+env -u JAVA_TOOL_OPTIONS -u _JAVA_OPTIONS "$JAVAC" -nowarn -Xlint:-options -proc:none -encoding UTF-8 --release $RELEASE \
+    -cp $CP -d $W/classes @$W/files.txt 2>&1 | grep -E "error" | head -20 || true
 (cd $W/src && find . -type f ! -name '*.java' -exec cp --parents {} $W/classes/ \;)
 rm -rf $W/classes/aQute
 mkdir -p "$OUT/bin" "$OUT/lib"
@@ -31,12 +41,12 @@ mkjar() { # name, then path patterns relative to classes; adds res/META-INF/<jar
 }
 cd $W/classes
 mkjar "$OUT/bin/tomcat-juli.jar" org/apache/juli
-mkjar "$OUT/lib/servlet-api.jar" $(ls -d jakarta/servlet/* | grep -v jakarta/servlet/jsp)
-mkjar "$OUT/lib/jsp-api.jar" jakarta/servlet/jsp
-mkjar "$OUT/lib/el-api.jar" jakarta/el
-mkjar "$OUT/lib/websocket-api.jar" jakarta/websocket
-mkjar "$OUT/lib/jaspic-api.jar" jakarta/security
-mkjar "$OUT/lib/annotations-api.jar" jakarta/annotation $(ls -d jakarta/* | grep -vE "jakarta/(servlet|el|websocket|security|annotation)$")
+mkjar "$OUT/lib/servlet-api.jar" $(ls -d $NS/servlet/* | grep -v $NS/servlet/jsp)
+mkjar "$OUT/lib/jsp-api.jar" $NS/servlet/jsp
+mkjar "$OUT/lib/el-api.jar" $NS/el
+mkjar "$OUT/lib/websocket-api.jar" $NS/websocket
+mkjar "$OUT/lib/jaspic-api.jar" $NS/security
+mkjar "$OUT/lib/annotations-api.jar" $NS/annotation $(ls -d $NS/* | grep -vE "$NS/(servlet|el|websocket|security|annotation)$")
 mkjar "$OUT/lib/jasper.jar" org/apache/jasper
 mkjar "$OUT/lib/jasper-el.jar" org/apache/el
 mkjar "$OUT/lib/catalina-ha.jar" org/apache/catalina/ha

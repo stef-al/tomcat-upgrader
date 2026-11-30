@@ -87,11 +87,24 @@ public final class JvmOptionMigrator {
         List<String> out = new ArrayList<>();
         List<String> gcLegacy = new ArrayList<>();
         int gcInsertAt = -1;
+        boolean loggc = false;
+        for (String x : tokens) {
+            loggc |= unquote(x).startsWith("-Xloggc:");
+        }
         for (int i = 0; i < tokens.size(); i++) {
             String raw = tokens.get(i);
             String t = unquote(raw);
             if (t.startsWith("$") || t.startsWith("%") || t.startsWith("${")) {
                 out.add(raw);
+                continue;
+            }
+            if (loggc && (t.equals("-verbose:gc") || t.equals("-verbosegc"))) {
+                // With -Xloggc the verbose output went to the GC log file; the new -Xlog setting covers it, while
+                // keeping -verbose:gc would add GC lines to catalina.out.
+                gcLegacy.add(t);
+                if (gcInsertAt < 0) {
+                    gcInsertAt = out.size();
+                }
                 continue;
             }
             // two-token options such as "--add-opens java.base/java.lang=ALL-UNNAMED" are kept as they are
@@ -140,8 +153,8 @@ public final class JvmOptionMigrator {
                     finding(Rules.JVM_OPTION, breaks ? Severity.WARNING : Severity.INFO, origin, line, "Replaced " + t
                             + " with " + repl + " (" + f.status(jdk) + "; " + f.note + ")", true);
                 } else if (breaks) {
-                    finding(Rules.JVM_OPTION, Severity.WARNING, origin, line, "Removed " + t + " (" + f.status(jdk)
-                            + "; " + f.note + ")", true);
+                    finding(Rules.JVM_OPTION, f.harmlessToDrop() ? Severity.INFO : Severity.WARNING, origin, line,
+                            "Removed " + t + " (" + f.status(jdk) + "; " + f.note + ")", true);
                 } else {
                     out.add(raw);
                     finding(Rules.JVM_OPTION, Severity.INFO, origin, line, t + " is " + f.status(jdk) + " (" + f.note

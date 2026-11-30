@@ -173,8 +173,11 @@ public final class XmlDocument {
             return;
         }
         if (keepRemovedAsComments) {
-            String c = "<!-- " + MARK + ": " + sanitizeComment(reason) + lineSep + e.indent() + "     "
-                    + sanitizeComment(e.sourceText()) + " -->";
+            String src = sanitizeComment(e.sourceText());
+            String c = src.indexOf('\n') >= 0
+                    ? "<!-- " + MARK + ": " + sanitizeComment(reason) + lineSep + e.indent() + src + lineSep
+                            + e.indent() + "-->"
+                    : "<!-- " + MARK + ": " + sanitizeComment(reason) + ": " + src + " -->";
             repls.add(new Repl(e.start, e.end, c, order++));
             removedRanges.add(new int[] {e.start, e.end});
         } else {
@@ -309,11 +312,15 @@ public final class XmlDocument {
         List<XmlElement.AttrState> states = e.attrs;
         String pendingNewlineWs = null;
         String lastWs = " ";
+        String lastNewlineWs = null;
         for (XmlElement.AttrState st : states) {
             if (st.original == null) {
                 continue;
             }
             String ws = text.substring(st.original.wsStart, st.original.nameStart);
+            if (ws.indexOf('\n') >= 0) {
+                lastNewlineWs = ws;
+            }
             if (st.removed) {
                 if (ws.indexOf('\n') >= 0 && pendingNewlineWs == null) {
                     pendingNewlineWs = ws;
@@ -333,7 +340,8 @@ public final class XmlDocument {
                         .append(escapeAttr(st.value, st.original.quote)).append(st.original.quote);
             }
         }
-        String newWs = lastWs.indexOf('\n') >= 0 ? lastWs : " ";
+        // In a tag that spreads its attributes over several lines, new attributes get lines of their own.
+        String newWs = lastWs.indexOf('\n') >= 0 ? lastWs : lastNewlineWs != null ? lastNewlineWs : " ";
         for (XmlElement.AttrState st : states) {
             if (st.original == null && !st.removed) {
                 sb.append(newWs).append(st.name).append("=\"").append(escapeAttr(st.value, '"')).append('"');
@@ -393,10 +401,23 @@ public final class XmlDocument {
         StringBuilder sb = new StringBuilder(lines[0]);
         for (int i = 1; i < lines.length; i++) {
             sb.append(lineSep);
-            if (!lines[i].isEmpty()) {
+            String line = lines[i];
+            if (!line.isEmpty()) {
                 sb.append(indent);
+                // Generated markup marks each nesting level with a tab; use the document's own indentation unit.
+                int tabs = 0;
+                while (tabs < line.length() && line.charAt(tabs) == '\t') {
+                    tabs++;
+                }
+                if (tabs > 0) {
+                    String unit = indentUnit();
+                    for (int t = 0; t < tabs; t++) {
+                        sb.append(unit);
+                    }
+                    line = line.substring(tabs);
+                }
             }
-            sb.append(lines[i]);
+            sb.append(line);
         }
         return sb.toString();
     }

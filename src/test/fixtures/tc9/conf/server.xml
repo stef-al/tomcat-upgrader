@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Production server.xml for the shop cluster (node 1).
+  Changes from stock: thread pool, compression, APR/OpenSSL TLS with HTTP/2, a JSSE TLS connector for
+  legacy clients, AJP for the Apache httpd front end, JDBC realm, proxy valves and a custom access log.
+-->
+<Server port="8005" shutdown="SHUTDOWN">
+  <Listener className="org.apache.catalina.startup.VersionLoggerListener" />
+  <!-- APR library loader. Documentation at /docs/apr.html -->
+  <Listener className="org.apache.catalina.core.AprLifecycleListener" SSLEngine="on" useAprConnector="false" />
+  <Listener className="org.apache.catalina.core.JreMemoryLeakPreventionListener" gcDaemonProtection="false" />
+  <Listener className="org.apache.catalina.mbeans.GlobalResourcesLifecycleListener" />
+  <Listener className="org.apache.catalina.core.ThreadLocalLeakPreventionListener" />
+
+  <GlobalNamingResources>
+    <Resource name="UserDatabase" auth="Container"
+              type="org.apache.catalina.UserDatabase"
+              description="User database that can be updated and saved"
+              factory="org.apache.catalina.users.MemoryUserDatabaseFactory"
+              pathname="conf/tomcat-users.xml" />
+  </GlobalNamingResources>
+
+  <Service name="Catalina">
+
+    <Executor name="tomcatThreadPool" namePrefix="catalina-exec-"
+              maxThreads="300" minSpareThreads="10" />
+
+    <Connector port="8080" protocol="HTTP/1.1"
+               executor="tomcatThreadPool"
+               connectionTimeout="20000"
+               redirectPort="8443"
+               compression="on"
+               compressibleMimeType="text/html,text/xml,text/plain,text/css,application/json"
+               rejectIllegalHeader="false"
+               URIEncoding="UTF-8" />
+
+    <!-- OpenSSL via APR, PEM certificate, HTTP/2 -->
+    <Connector port="8443" protocol="org.apache.coyote.http11.Http11AprProtocol"
+               maxThreads="150" SSLEnabled="true" scheme="https" secure="true"
+               SSLCertificateFile="${catalina.base}/conf/tls/localhost-cert.pem"
+               SSLCertificateKeyFile="${catalina.base}/conf/tls/localhost-key.pem"
+               SSLProtocol="TLSv1.2+TLSv1.3"
+               SSLCipherSuite="HIGH:!aNULL:!MD5"
+               SSLHonorCipherOrder="true">
+        <UpgradeProtocol className="org.apache.coyote.http2.Http2Protocol"
+                         compression="on" maxHeaderSize="16384" />
+    </Connector>
+
+    <!-- JSSE connector kept for old clients -->
+    <Connector port="8444" protocol="org.apache.coyote.http11.Http11NioProtocol"
+               maxThreads="150" SSLEnabled="true" scheme="https" secure="true"
+               keystoreFile="conf/tls/localhost.jks" keystorePass="changeit" keyAlias="tomcat"
+               clientAuth="false" sslProtocol="TLS" sslEnabledProtocols="TLSv1.2,TLSv1.3" />
+
+    <!-- AJP for the httpd front end -->
+    <Connector protocol="AJP/1.3" address="127.0.0.1" port="8009"
+               redirectPort="8443" requiredSecret="s3cr3t-ajp" />
+
+    <Engine name="Catalina" defaultHost="localhost">
+
+      <Realm className="org.apache.catalina.realm.LockOutRealm" failureCount="5" lockOutTime="600">
+        <Realm className="org.apache.catalina.realm.JDBCRealm"
+               driverName="org.hsqldb.jdbc.JDBCDriver"
+               connectionURL="jdbc:hsqldb:mem:realm"
+               connectionName="SA" connectionPassword=""
+               userTable="users" userNameCol="user_name" userCredCol="user_pass"
+               userRoleTable="user_roles" roleNameCol="role_name" />
+        <Realm className="org.apache.catalina.realm.UserDatabaseRealm"
+               resourceName="UserDatabase"/>
+      </Realm>
+
+      <Host name="localhost" appBase="webapps"
+            unpackWARs="true" autoDeploy="true">
+
+        <Valve className="org.apache.catalina.valves.RemoteIpValve"
+               internalProxies="10\.\d{1,3}\.\d{1,3}\.\d{1,3}"
+               remoteIpHeader="x-forwarded-for" protocolHeader="x-forwarded-proto" />
+
+        <Valve className="com.example.valves.HeaderValve" headerName="X-Site" headerValue="shop-node1" />
+
+        <Valve className="org.apache.catalina.valves.ErrorReportValve" showReport="false" showServerInfo="false" />
+
+        <!-- %D was microseconds in Tomcat 9 -->
+        <Valve className="org.apache.catalina.valves.AccessLogValve" directory="logs"
+               prefix="localhost_access_log" suffix=".txt"
+               pattern="%h %l %u %t &quot;%r&quot; %s %b %D" />
+
+      </Host>
+    </Engine>
+  </Service>
+</Server>

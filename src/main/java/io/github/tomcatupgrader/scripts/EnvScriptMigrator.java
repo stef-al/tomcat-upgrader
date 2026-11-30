@@ -200,13 +200,17 @@ public final class EnvScriptMigrator {
             case "LOGGING_CONFIG":
                 if (ctx.inTarget(Rules.LOGGING_CONFIG_ENV.since())) {
                     rebuiltName = batch ? "CATALINA_LOGGING_CONFIG" : "CATALINA_LOGGING_CONFIG";
-                    ctx.add(Rules.LOGGING_CONFIG_ENV.finding(Severity.WARNING).file(fileLabel).line(lineNo).fixed(true)
+                    ctx.add(Rules.LOGGING_CONFIG_ENV.finding(Severity.INFO).file(fileLabel).line(lineNo).fixed(true)
                             .message("Renamed LOGGING_CONFIG to CATALINA_LOGGING_CONFIG").build());
                 }
                 break;
             case "JAVA_ENDORSED_DIRS":
-                ctx.add(Rules.ENDORSED.finding(Severity.WARNING).file(fileLabel).line(lineNo).fixed(true)
-                        .message("Commented out JAVA_ENDORSED_DIRS: endorsed directories are not supported on Java 9+")
+                List<String> endorsedJars = jarsIn(sourcePath(inner));
+                ctx.add(Rules.ENDORSED.finding(endorsedJars.isEmpty() ? Severity.INFO : Severity.WARNING)
+                        .file(fileLabel).line(lineNo).fixed(true)
+                        .message("Commented out JAVA_ENDORSED_DIRS: endorsed directories are not supported on Java 9+"
+                                + (endorsedJars.isEmpty() ? "" : "; the directory holds " + endorsedJars
+                                        + ": drop them if the JDK now provides the API, or move them to lib/"))
                         .build());
                 return commentOut(render(indent, prefix, name, quote, inner, trailing, batch),
                         "endorsed standards are not supported on Java 9+", batch);
@@ -233,8 +237,18 @@ public final class EnvScriptMigrator {
     private String javaHome(String indent, String prefix, String name, String quote, String inner, String trailing,
             String fileLabel, int lineNo, boolean batch) {
         int required = ctx.targetVersion.minimumJava();
-        if (ctx.options.javaHome != null) {
-            String newHome = ctx.options.javaHome.toString();
+        String given = ctx.options.javaHome == null ? null : ctx.options.javaHome.toString();
+        boolean windowsPath = given != null && (given.matches("^[A-Za-z]:[\\\\/].*") || given.startsWith("\\\\"));
+        if (given != null && windowsPath != batch) {
+            // --java-home describes this machine; a setenv.bat on Linux (or setenv.sh on Windows) is for another one.
+            ctx.add(Rules.JAVA_HOME.finding(Severity.WARNING).file(fileLabel).line(lineNo)
+                    .message(name + "=" + inner + " is for " + (batch ? "Windows" : "Unix") + " hosts and was left "
+                            + "unchanged (--java-home is a " + (windowsPath ? "Windows" : "Unix") + " path); point it "
+                            + "to a Java " + required + "+ installation there").build());
+            return render(indent, prefix, name, quote, inner, trailing, batch);
+        }
+        if (given != null) {
+            String newHome = given;
             if (!newHome.equals(inner)) {
                 ctx.add(Rules.JAVA_HOME.finding(Severity.INFO).file(fileLabel).line(lineNo).fixed(true)
                         .message(name + " set to " + newHome + " (was " + inner + ")").build());
@@ -320,5 +334,38 @@ public final class EnvScriptMigrator {
             out.add(r.replace("\n", sep));
         }
         return String.join(sep, out);
+    }
+
+    /** Resolves $CATALINA_HOME / $CATALINA_BASE style references against the source installation. */
+    private Path sourcePath(String v) {
+        if (ctx.source == null) {
+            return null;
+        }
+        String s = v.replace("\"", "");
+        for (String n : new String[] {"CATALINA_HOME", "CATALINA_BASE"}) {
+            String repl = (n.equals("CATALINA_HOME") ? ctx.source.home : ctx.source.base).toString();
+            s = s.replace("${" + n + "}", repl).replace("$" + n, repl).replace("%" + n + "%", repl);
+        }
+        if (s.contains("$") || s.contains("%")) {
+            return null;
+        }
+        try {
+            return Paths.get(s);
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    private static List<String> jarsIn(Path dir) {
+        List<String> l = new java.util.ArrayList<>();
+        if (dir == null || !Files.isDirectory(dir)) {
+            return l;
+        }
+        try (java.util.stream.Stream<Path> st = Files.list(dir)) {
+            st.map(p -> p.getFileName().toString()).filter(n -> n.endsWith(".jar")).sorted().forEach(l::add);
+        } catch (java.io.IOException e) {
+            // unreadable: nothing to report
+        }
+        return l;
     }
 }

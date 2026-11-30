@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Context antiResourceLocking="false" reloadable="false" useHttpOnly="true">
+    <Loader reloadable="true" delegate="false"/>
+    <CookieProcessor className="org.apache.tomcat.util.http.LegacyCookieProcessor" />
+    <Parameter name="shop.mode" value="legacy" override="false"/>
+    <JarScanner scanClassPath="false" />
+</Context>

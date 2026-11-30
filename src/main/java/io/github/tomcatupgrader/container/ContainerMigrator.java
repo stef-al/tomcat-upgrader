@@ -41,6 +41,9 @@ public final class ContainerMigrator {
     private static final Pattern TOMCAT_HOME = Pattern.compile("^(?:/usr/local/tomcat|\\$\\{?CATALINA_HOME\\}?)/?(.*)$");
     private static final Pattern YAML_IMAGE = Pattern.compile("^(\\s*-?\\s*image:\\s*[\"']?)([^\\s\"']+)([\"']?.*)$");
     private static final Pattern YAML_ENV_NAME = Pattern.compile("^\\s*-\\s*name:\\s*[\"']?(\\w+)[\"']?\\s*$");
+    private static final Pattern YAML_REPOSITORY = Pattern.compile("^\\s*repository:\\s*[\"']?([^\\s\"']+)[\"']?\\s*$");
+    private static final Pattern YAML_TAG = Pattern.compile("^(\\s*tag:\\s*)([\"']?)([\\w.-]+)\\2(\\s*(?:#.*)?)$");
+    private static final Pattern HELM_DEFAULT = Pattern.compile("default\\s+\"(\\d+(?:\\.\\d+)*(?:-[\\w.-]+)?)\"");
     private static final Pattern YAML_VALUE = Pattern.compile("^(\\s*value:\\s*)([\"']?)(.*?)(\\2)\\s*$");
     private static final Pattern YAML_KV_ENV = Pattern.compile("^(\\s*-?\\s*)(JAVA_OPTS|CATALINA_OPTS|JDK_JAVA_OPTIONS)"
             + "([:=]\\s*)([\"']?)(.*?)(\\4)\\s*$");
@@ -347,10 +350,40 @@ public final class ContainerMigrator {
         String[] lines = t.content.replace("\r\n", "\n").split("\n", -1);
         List<String> res = new ArrayList<>();
         String pendingEnv = null;
+        int tomcatRepoLine = -1;
         for (int i = 0; i < lines.length; i++) {
             String l = lines[i];
+            // Helm values: "repository: tomcat" followed by "tag: 9.0-jdk17"
+            Matcher repo = YAML_REPOSITORY.matcher(l);
+            if (repo.matches()) {
+                tomcatRepoLine = repo.group(1).matches("(?:docker\\.io/)?(?:library/)?tomcat") ? i : -1;
+            }
+            Matcher tag = YAML_TAG.matcher(l);
+            if (tag.matches() && tomcatRepoLine >= 0 && i - tomcatRepoLine <= 6) {
+                DockerTags.Mapping map = DockerTags.map("tomcat:" + tag.group(3), ctx.targetVersion, dockerJava());
+                if (map != null) {
+                    String newTag = map.newImage.substring(map.newImage.indexOf(':') + 1);
+                    l = tag.group(1) + tag.group(2) + newTag + tag.group(2) + tag.group(4);
+                    ctx.add(Rules.K8S.finding(Severity.INFO).file(label).line(i + 1).fixed(true).message("tomcat image "
+                            + "tag " + tag.group(3) + " -> " + newTag).build());
+                }
+                tomcatRepoLine = -1;
+            }
+            if (l.contains("image:") && l.contains("{{")) {
+                Matcher d = HELM_DEFAULT.matcher(l);
+                String hint = "";
+                if (d.find()) {
+                    DockerTags.Mapping map = DockerTags.map("tomcat:" + d.group(1), ctx.targetVersion, dockerJava());
+                    if (map != null) {
+                        hint = "; for example change the default tag " + d.group(1) + " to "
+                                + map.newImage.substring(map.newImage.indexOf(':') + 1);
+                    }
+                }
+                ctx.add(Rules.K8S.finding(Severity.WARNING).file(label).line(i + 1).message("Templated image reference; "
+                        + "set the tomcat tag in the chart values" + hint).build());
+            }
             Matcher im = YAML_IMAGE.matcher(l);
-            if (im.matches()) {
+            if (im.matches() && !l.contains("{{")) {
                 DockerTags.Mapping map = DockerTags.map(im.group(2), ctx.targetVersion, dockerJava());
                 if (map != null) {
                     l = im.group(1) + map.newImage + im.group(3);

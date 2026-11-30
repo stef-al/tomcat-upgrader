@@ -88,7 +88,7 @@ public final class Distribution {
         if (known == null) {
             throw new IllegalArgumentException("Unknown Tomcat line " + line);
         }
-        Log.warn("Using %s, the newest %s release known to this build of the tool; pass an exact --target-version "
+        Log.warn("Using %s, the newest %s release known to this build of the tool; pass an exact version (--target X.Y.Z) "
                 + "to use a newer one.", known, line);
         return known;
     }

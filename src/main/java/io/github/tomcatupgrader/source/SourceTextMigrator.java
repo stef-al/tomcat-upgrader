@@ -132,6 +132,12 @@ public final class SourceTextMigrator {
         }
         if (name.equals("web.xml") || name.equals("web-fragment.xml")) {
             out = webXmlSchema(out, rel);
+            // the same rules as for deployed applications: removed filters, init-params, JAX-RPC ...
+            out = new io.github.tomcatupgrader.config.WebXmlMigrator(ctx).applyRules(out, rel, false);
+        }
+        if (name.equals("context.xml") && rel.replace('\\', '/').contains("META-INF/")) {
+            out = new io.github.tomcatupgrader.config.ServerXmlMigrator(ctx).migrate(out, rel,
+                    io.github.tomcatupgrader.config.ServerXmlMigrator.Kind.CONTEXT);
         }
         if (!out.equals(s)) {
             FileUtil.write(target, t, out);

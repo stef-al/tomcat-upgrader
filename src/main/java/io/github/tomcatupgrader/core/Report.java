@@ -118,4 +118,9 @@ public final class Report {
     public long openWarnings() {
         return findings.stream().filter(f -> f.severity() == Finding.Severity.WARNING && !f.fixed()).count();
     }
+
+    /** Warnings, whether the tool already changed something or not: each needs a person to look at it. */
+    public long toReview() {
+        return findings.stream().filter(f -> f.severity() == Finding.Severity.WARNING).count();
+    }
 }

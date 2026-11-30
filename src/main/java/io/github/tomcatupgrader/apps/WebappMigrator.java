@@ -58,6 +58,8 @@ public final class WebappMigrator {
         public String contextPath;
         public Path descriptor;
         public boolean external;
+        /** Provided by a distribution package (tomcatN-admin and similar), not by the user. */
+        public boolean packaged;
     }
 
     private final MigrationContext ctx;
@@ -142,6 +144,17 @@ public final class WebappMigrator {
                 }
                 Path db = Paths.get(ctx.resolve(docBase));
                 Path resolved = db.isAbsolute() ? db : h.srcAppBase.resolve(db.toString());
+                boolean packaged = false;
+                if (db.isAbsolute() && ctx.source != null) {
+                    String dbs = db.toString().replace('\\', '/');
+                    // Debian/Ubuntu tomcatN-admin, -docs and -examples packages keep their webapps in /usr/share
+                    packaged = (ctx.source.layout == io.github.tomcatupgrader.discovery.TomcatInstallation.Layout.DEBIAN
+                            || ctx.source.layout == io.github.tomcatupgrader.discovery.TomcatInstallation.Layout.RPM)
+                            && dbs.matches("/usr/share/tomcat\\d*(-admin|-docs|-examples|/webapps)/.*");
+                    if (!ctx.source.root.equals(Paths.get("/"))) {
+                        resolved = ctx.source.root.resolve(dbs.substring(1));
+                    }
+                }
                 boolean inside = resolved.toAbsolutePath().normalize().startsWith(h.srcAppBase.toAbsolutePath().normalize());
                 AppEntry a = byName.get(name);
                 if (a == null || !inside) {
@@ -152,6 +165,7 @@ public final class WebappMigrator {
                     a.external = !inside;
                     byName.put(name, a);
                 }
+                a.packaged = packaged;
                 a.descriptor = d;
             } catch (RuntimeException e) {
                 Log.debug("Cannot read descriptor %s: %s", d, e.getMessage());
@@ -184,7 +198,9 @@ public final class WebappMigrator {
             Set<String> present = new LinkedHashSet<>();
             for (AppEntry a : apps(h)) {
                 present.add(a.name);
-                if (STOCK_APPS.contains(a.name) && isStock(a) && !a.external) {
+                if (a.packaged) {
+                    packagedApp(a);
+                } else if (STOCK_APPS.contains(a.name) && isStock(a) && !a.external) {
                     stockApp(a, targetHome);
                 } else {
                     legacyUsed |= userApp(a);
@@ -268,6 +284,19 @@ public final class WebappMigrator {
                 sum.action += ", web.xml customizations merged";
             }
         }
+        ctx.report.addApp(sum);
+    }
+
+    /** An application installed by a distribution package (e.g. tomcat9-admin): the new package provides it. */
+    private void packagedApp(AppEntry a) {
+        Report.AppSummary sum = summary(a, "package");
+        String pkg = a.src.toString().replaceAll(".*/usr/share/([^/]+)/.*", "$1");
+        String newPkg = pkg.replaceAll("tomcat\\d+", "tomcat" + ctx.targetVersion.major());
+        sum.namespace = "stock";
+        sum.action = "provided by the " + newPkg + " package";
+        ctx.add(Rules.STOCK_WEBAPP.finding(Severity.INFO).file(FileUtil.rel(srcConf, a.descriptor)).message("'"
+                + a.name + "' comes from the " + pkg + " package; install " + newPkg + " (the context descriptor now "
+                + "points to its files)").build());
         ctx.report.addApp(sum);
     }
 

@@ -30,6 +30,11 @@ public final class TomcatInstallation {
     public Layout layout = Layout.TARBALL;
     /** Package name for distro layouts, e.g. {@code tomcat9}. */
     public String packageName;
+    /**
+     * Filesystem root of a Debian/RPM layout: "/" on a live system, or the directory holding an extracted image,
+     * snapshot or chroot (its usr/, etc/ and var/ are used instead of the host's).
+     */
+    public Path root = java.nio.file.Paths.get("/");
     /** Files that set JVM options or environment for this instance. */
     public final List<Path> envFiles = new ArrayList<>();
     public final List<Path> systemdUnits = new ArrayList<>();

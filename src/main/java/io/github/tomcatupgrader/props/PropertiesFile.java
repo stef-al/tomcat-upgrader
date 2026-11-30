@@ -251,11 +251,85 @@ public final class PropertiesFile {
                 return;
             }
             boolean multiline = e.raw.contains("\\" + lineSep) || e.raw.contains("\\\n");
-            e.raw = format(key, value, multiline);
+            e.raw = format(key, value, multiline, separatorOf(e.raw));
             e.value = value;
             return;
         }
-        entries.add(new Entry(format(key, value, false), key, value, true));
+        entries.add(new Entry(format(key, value, false, "="), key, value, true));
+    }
+
+    /** The key/value separator of a raw property line ("=", " = ", ":" or blanks), keeping the author's style. */
+    static String separatorOf(String raw) {
+        String line = stripLeading(raw.split("\r?\n", 2)[0]);
+        int i = 0;
+        while (i < line.length()) {
+            char c = line.charAt(i);
+            if (c == '\\' && i + 1 < line.length()) {
+                i += 2;
+                continue;
+            }
+            if (c == '=' || c == ':' || c == ' ' || c == '\t' || c == '\f') {
+                break;
+            }
+            i++;
+        }
+        int start = i;
+        while (i < line.length() && (line.charAt(i) == ' ' || line.charAt(i) == '\t')) {
+            i++;
+        }
+        if (i < line.length() && (line.charAt(i) == '=' || line.charAt(i) == ':')) {
+            i++;
+            while (i < line.length() && (line.charAt(i) == ' ' || line.charAt(i) == '\t')) {
+                i++;
+            }
+        }
+        String sep = line.substring(start, i);
+        return sep.isEmpty() || sep.endsWith("\\") ? "=" : sep;
+    }
+
+    /**
+     * Appends a property copied from another file exactly as written there, together with the comment lines directly
+     * above it. Used for properties a user added, so their formatting and explanations survive a merge.
+     */
+    public void appendFrom(PropertiesFile other, String key, boolean separate) {
+        int idx = -1;
+        for (int i = 0; i < other.entries.size(); i++) {
+            Entry e = other.entries.get(i);
+            if (e.property && e.key.equals(key)) {
+                idx = i;
+                break;
+            }
+        }
+        if (idx < 0) {
+            return;
+        }
+        int first = idx;
+        while (first > 0) {
+            Entry prev = other.entries.get(first - 1);
+            String t = stripLeading(prev.raw);
+            if (prev.property || t.isEmpty() || !(t.startsWith("#") || t.startsWith("!"))) {
+                break;
+            }
+            first--;
+        }
+        if (separate && !entries.isEmpty() && !stripLeading(entries.get(entries.size() - 1).raw).isEmpty()) {
+            entries.add(new Entry("", null, null, false));
+        }
+        for (int i = first; i <= idx; i++) {
+            Entry e = other.entries.get(i);
+            entries.add(new Entry(e.raw, e.key, e.value, e.property));
+        }
+    }
+
+    /** Keys of the properties in file order. */
+    public List<String> keyOrder() {
+        List<String> l = new ArrayList<>();
+        for (Entry e : entries) {
+            if (e.property) {
+                l.add(e.key);
+            }
+        }
+        return l;
     }
 
     /** Appends a new property (with an optional comment line above it). */
@@ -289,10 +363,10 @@ public final class PropertiesFile {
         }
     }
 
-    private String format(String key, String value, boolean multiline) {
+    private String format(String key, String value, boolean multiline, String sep) {
         if (multiline && value.contains(",")) {
             String[] items = value.split(",");
-            StringBuilder sb = new StringBuilder(escapeKey(key)).append("=\\").append(lineSep);
+            StringBuilder sb = new StringBuilder(escapeKey(key)).append(sep).append("\\").append(lineSep);
             for (int i = 0; i < items.length; i++) {
                 sb.append(escapeValue(items[i].trim()));
                 if (i < items.length - 1) {
@@ -301,7 +375,7 @@ public final class PropertiesFile {
             }
             return sb.toString();
         }
-        return escapeKey(key) + "=" + escapeValue(value);
+        return escapeKey(key) + sep + escapeValue(value);
     }
 
     public String render() {

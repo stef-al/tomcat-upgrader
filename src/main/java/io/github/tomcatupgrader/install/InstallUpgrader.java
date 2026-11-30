@@ -59,6 +59,22 @@ public final class InstallUpgrader {
         return ctx;
     }
 
+    /** Whether this run created the new CATALINA_HOME (and may therefore write into it). */
+    private boolean ownsHome;
+
+    private static boolean hasUserJars(Path lib) throws IOException {
+        if (!Files.isDirectory(lib)) {
+            return false;
+        }
+        for (Path p : FileUtil.list(lib)) {
+            String n = FileUtil.fileName(p);
+            if (n.endsWith(".jar") && !io.github.tomcatupgrader.apps.Libraries.isStockLib(n)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public void run() throws IOException {
         TomcatInstallation src = InstallationDetector.detect(o.sourceHome, o.sourceBase, o.sourceVersion, o.layout);
         ctx.source = src;
@@ -101,11 +117,22 @@ public final class InstallUpgrader {
         LibMigrator libs = new LibMigrator(ctx);
         libs.migrate(src.lib(), ctx.outBase.resolve("lib"), "lib");
         if (src.separateBase()) {
-            libs.migrate(src.homeLib(), ctx.outHome.resolve("lib"), "CATALINA_HOME/lib");
+            if (ownsHome) {
+                libs.migrate(src.homeLib(), ctx.outHome.resolve("lib"), "CATALINA_HOME/lib");
+            } else {
+                // A shared or package-managed CATALINA_HOME is not written to: user jars go to the new base.
+                int before = report.findings().size();
+                libs.migrate(src.homeLib(), ctx.outBase.resolve("lib"), "CATALINA_HOME/lib");
+                if (report.findings().size() > before || hasUserJars(src.homeLib())) {
+                    ctx.add(Rules.LIB_EXTERNAL.finding(Severity.INFO).file("CATALINA_HOME/lib").message("Jars you "
+                            + "added to the old CATALINA_HOME/lib were placed in the new CATALINA_BASE/lib, because "
+                            + ctx.outHome + " is not written to").build());
+                }
+            }
         }
         Path cp = src.conf.resolve("catalina.properties");
         if (Files.isRegularFile(cp)) {
-            libs.checkExternalLoaderPaths(FileUtil.read(cp), src.base, src.home);
+            libs.migrateLoaderPaths(FileUtil.read(cp), src.base, src.home, ctx.outBase, ctx.outHome, ownsHome);
         }
 
         Log.step("Migrating web applications");
@@ -124,7 +151,9 @@ public final class InstallUpgrader {
         }
         if (o.verify && !o.dryRun) {
             Log.step("Verifying the migrated instance");
-            new SmokeTester(ctx).run(ctx.outHome, ctx.outBase, outConf);
+            // Distro layouts stage only configuration; run it with the target distribution's binaries.
+            Path verifyHome = InstallationDetector.isHome(ctx.outHome) ? ctx.outHome : stockHome;
+            new SmokeTester(ctx).run(verifyHome, ctx.outBase, outConf);
         }
         nextSteps();
     }
@@ -147,7 +176,7 @@ public final class InstallUpgrader {
         if (o.targetVersion != null) {
             TomcatVersion requested = dist.resolveVersion(o.targetVersion);
             if (tv != null && !tv.equals(requested) && o.targetVersion.split("\\.").length >= 3) {
-                throw new IllegalArgumentException("--target-version " + requested + " does not match the provided "
+                throw new IllegalArgumentException("--target " + requested + " does not match the provided "
                         + "distribution (" + tv + ")");
             }
             if (tv == null) {
@@ -223,7 +252,7 @@ public final class InstallUpgrader {
                 String old = src.packageName != null ? src.packageName : "tomcat" + ctx.sourceVersion.major();
                 ctx.outBase = outRoot.resolve("var/lib/" + newPackage);
                 outConf = outRoot.resolve("etc/" + newPackage);
-                Path installed = Paths.get("/usr/share/" + newPackage);
+                Path installed = src.root.resolve("usr/share/" + newPackage);
                 ctx.outHome = Files.isRegularFile(installed.resolve("lib/catalina.jar")) ? installed
                         : outRoot.resolve("usr/share/" + newPackage);
                 finalHome = Paths.get("/usr/share/" + newPackage);
@@ -284,6 +313,7 @@ public final class InstallUpgrader {
         if (o.targetHome != null && home.equals(o.targetHome.toAbsolutePath().normalize())) {
             stockHome = home;
         } else {
+            ownsHome = true;
             if (o.targetHome != null) {
                 Log.info("Copying %s to %s", o.targetHome, home);
                 FileUtil.copyTree(o.targetHome, home);
@@ -355,8 +385,10 @@ public final class InstallUpgrader {
             Path dest;
             if (f.startsWith(src.base) || f.startsWith(src.home)) {
                 dest = (f.startsWith(src.base) ? ctx.outBase : ctx.outHome).resolve("bin").resolve(name);
-            } else if (src.layout == Layout.DEBIAN && f.toString().startsWith("/etc/default/")) {
+            } else if (src.layout == Layout.DEBIAN && f.startsWith(src.root.resolve("etc/default"))) {
                 dest = outRoot.resolve("etc/default/" + newPackage);
+            } else if (f.startsWith(src.root)) {
+                dest = outRoot.resolve(src.root.relativize(f).toString());
             } else {
                 dest = outRoot.resolve(f.toString().replaceFirst("^/", ""));
             }
@@ -379,12 +411,16 @@ public final class InstallUpgrader {
         ServiceMigrator svc = new ServiceMigrator(ctx, repl);
         for (Path unit : src.systemdUnits) {
             boolean dropIn = unit.getParent().getFileName().toString().endsWith(".service.d");
-            if (src.layout == Layout.DEBIAN && !dropIn && unit.toString().startsWith("/lib/")
-                    || unit.toString().startsWith("/usr/lib/")) {
+            String relUnit = unit.startsWith(src.root) ? src.root.relativize(unit).toString()
+                    : unit.toString().replaceFirst("^/", "");
+            boolean vendor = relUnit.startsWith("lib/") || relUnit.startsWith("usr/lib/");
+            if ((src.layout == Layout.DEBIAN || src.layout == Layout.RPM) && vendor && !dropIn) {
+                // The package's own unit is replaced by the new package; local changes live in /etc.
+                Log.debug("Skipping vendor unit %s", unit);
                 continue;
             }
-            String migrated = svc.migrateSystemdUnit(FileUtil.read(unit), unit.toString());
-            String rel = unit.toString().replaceFirst("^/", "");
+            String migrated = svc.migrateSystemdUnit(FileUtil.read(unit), "/" + relUnit);
+            String rel = relUnit;
             if (newPackage != null && src.packageName != null) {
                 rel = rel.replace(src.packageName, newPackage);
             }

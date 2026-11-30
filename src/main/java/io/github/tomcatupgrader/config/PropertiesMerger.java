@@ -54,6 +54,7 @@ public final class PropertiesMerger {
         keys.addAll(t.keys());
         int carried = 0;
         List<String> conflicts = new ArrayList<>();
+        List<String> added = new ArrayList<>();
         for (String k : keys) {
             String bv = b.get(k);
             String mv = m.get(k);
@@ -71,7 +72,7 @@ public final class PropertiesMerger {
             if (Objects.equals(bv, tv) || Objects.equals(mv, tv)) {
                 if (!Objects.equals(mv, tv)) {
                     if (tv == null && bv == null) {
-                        out.add(k, mv, null);
+                        added.add(k);
                     } else {
                         out.set(k, mv);
                     }
@@ -100,6 +101,16 @@ public final class PropertiesMerger {
             out.set(k, mv);
             carried++;
             conflicts.add(k + " (new default: " + tv + ")");
+        }
+        // Properties the user added keep their place relative to each other, their comments and their formatting.
+        List<String> order = m.keyOrder();
+        added.sort((x, y) -> Integer.compare(order.indexOf(x), order.indexOf(y)));
+        String previous = null;
+        for (String k : added) {
+            int pos = order.indexOf(k);
+            boolean adjacent = previous != null && order.indexOf(previous) == pos - 1;
+            out.appendFrom(m, k, !adjacent);
+            previous = k;
         }
         if (carried > 0 || !conflicts.isEmpty()) {
             ctx.add(Rules.CONF_MERGE.finding(conflicts.isEmpty() ? Severity.INFO : Severity.WARNING).file(fileLabel)

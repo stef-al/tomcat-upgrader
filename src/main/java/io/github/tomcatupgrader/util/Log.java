@@ -7,6 +7,9 @@ public final class Log {
 
     private static boolean quiet;
     private static boolean verbose;
+    /** Strong reference so the level set below is not lost when the logger is garbage collected. */
+    private static final java.util.logging.Logger MIGRATION_TOOL_LOG =
+            java.util.logging.Logger.getLogger("org.apache.tomcat.jakartaee");
     private static PrintStream out = System.out;
     private static PrintStream err = System.err;
 
@@ -16,6 +19,8 @@ public final class Log {
     public static void configure(boolean q, boolean v) {
         quiet = q;
         verbose = v;
+        // The bundled migration tool logs every conversion through java.util.logging; keep that for --verbose.
+        MIGRATION_TOOL_LOG.setLevel(v ? java.util.logging.Level.INFO : java.util.logging.Level.WARNING);
     }
 
     public static void redirect(PrintStream o, PrintStream e) {

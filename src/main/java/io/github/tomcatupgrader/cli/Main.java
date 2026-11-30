@@ -122,8 +122,8 @@ public final class Main {
     private static int finish(Options o, Report report, Path dir) throws IOException {
         List<Path> files = new ReportWriter(report).write(dir, o.formats);
         Log.info("");
-        Log.info("Result: %d open error(s), %d warning(s) to review, %d change(s) made automatically",
-                report.openErrors(), report.openWarnings(), report.countFixed());
+        Log.info("Result: %d open error(s), %d item(s) to review, %d change(s) made automatically",
+                report.openErrors(), report.toReview(), report.countFixed());
         for (Finding f : report.findings()) {
             if (f.severity() == Finding.Severity.ERROR && !f.fixed()) {
                 Log.info("  ERROR %s: %s%s", f.ruleId(), f.message(), f.file() != null ? " [" + f.file() + "]" : "");
@@ -196,9 +196,17 @@ public final class Main {
             throw new IllegalArgumentException("--project <dir> is required");
         }
         Report report = new Report("source");
+        if (!o.profileSet) {
+            // Source code moves to Jakarta EE as a whole (validation, persistence, mail ... together with the
+            // dependency upgrades), not only the packages Tomcat provides.
+            o.profile = "EE";
+        }
         MigrationContext ctx = standaloneContext(o, report, "11.0");
-        Path work = new SourceMigrator(ctx).run();
-        return finish(o, report, o.reportDir != null ? o.reportDir : work.resolve("tomcat-upgrade-report"));
+        new SourceMigrator(ctx).run();
+        // keep the report out of the project tree: next to the output, or in the working directory for --in-place
+        Path dir = o.reportDir != null ? o.reportDir : o.output != null && !o.inPlace
+                ? o.output.resolveSibling(o.output.getFileName() + "-upgrade-report") : Paths.get("tomcat-upgrade-report");
+        return finish(o, report, dir);
     }
 
     private static int springBoot(Options o) throws IOException {
@@ -225,13 +233,25 @@ public final class Main {
             Log.step("Migrating %s", o.dockerfile);
             cm.dockerfile(o.dockerfile, o.dockerContext, o.output != null ? o.output.resolve("docker") : null);
         }
+        Path context = o.dockerfile == null ? null
+                : (o.dockerContext != null ? o.dockerContext : o.dockerfile.toAbsolutePath().getParent());
         for (Path k : o.kubernetesPaths) {
             List<Path> files = Files.isDirectory(k) ? FileUtil.walkFiles(k) : List.of(k);
             for (Path f : files) {
                 if (ContainerMigrator.isManifest(f)) {
                     Log.step("Migrating %s", f);
-                    Path out = o.output == null ? null : o.output.resolve("k8s").resolve(Files.isDirectory(k)
-                            ? FileUtil.rel(k, f) : FileUtil.fileName(f));
+                    Path out = null;
+                    if (o.output != null) {
+                        Path abs = f.toAbsolutePath().normalize();
+                        if (context != null && abs.startsWith(context.toAbsolutePath().normalize())) {
+                            // inside the Docker build context: replace the plain copy made with the context
+                            out = o.output.resolve("docker").resolve(FileUtil.rel(context.toAbsolutePath().normalize(),
+                                    abs));
+                        } else {
+                            out = o.output.resolve("k8s").resolve(Files.isDirectory(k)
+                                    ? FileUtil.fileName(k) + "/" + FileUtil.rel(k, f) : FileUtil.fileName(f));
+                        }
+                    }
                     cm.manifest(f, out);
                 }
             }
@@ -338,6 +358,7 @@ public final class Main {
                     break;
                 case "--profile":
                     o.profile = (v != null ? v : args[++i]).toUpperCase(Locale.ROOT);
+                    o.profileSet = true;
                     break;
                 case "--preserve-behavior":
                 case "--preserve-behaviour":
@@ -461,7 +482,7 @@ public final class Main {
     }
 
     private static Path path(String s) {
-        return Paths.get(s);
+        return Paths.get(s).toAbsolutePath().normalize();
     }
 
     static String usage() {

@@ -44,6 +44,14 @@ public final class JvmFlags {
             this.note = note;
         }
 
+        /**
+         * Whether dropping the option leaves the JVM's behaviour unchanged (it was a no-op, or a sub-option of a
+         * collector whose own removal is reported).
+         */
+        public boolean harmlessToDrop() {
+            return HARMLESS.contains(display);
+        }
+
         /** Whether the option needs attention on the given JDK. */
         public boolean affects(int jdk) {
             return (failsIn > 0 && jdk >= failsIn) || (ignoredIn > 0 && jdk >= ignoredIn)
@@ -62,6 +70,13 @@ public final class JvmFlags {
     }
 
     private static final List<Flag> FLAGS = new ArrayList<>();
+
+    private static final java.util.Set<String> HARMLESS = new java.util.HashSet<>(java.util.Arrays.asList(
+            "-XX:PermSize", "-XX:MaxPermSize", "-XX:+UseParNewGC", "-XX:CMS*", "-XX:+UseCMS*", "-XX:+AggressiveOpts",
+            "-XX:+UseFastAccessorMethods", "-XX:+UnlockCommercialFeatures", "-XX:+UseSplitVerifier",
+            "-XX:+UseVMInterruptibleIO", "-XX:+UseStringCache", "-XX:+UseAppCDS", "-XX:+UseCGroupMemoryLimitForHeap",
+            "-XX:+UseMembar", "-XX:+UseLargePagesInMetaspace", "-XX:+ZGenerational", "-XX:+UseOptoBiasInlining",
+            "-XX:+UseLWPSynchronization", "-XX:BiasedLockingStartupDelay"));
 
     private static void drop(String regex, String display, int dep, int ign, int fail, String note) {
         FLAGS.add(new Flag(regex, display, dep, ign, fail, Action.DROP, null, note));

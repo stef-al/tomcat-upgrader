@@ -100,34 +100,41 @@ public final class ServerXmlMigrator {
                 "Removed in 10.0; requests with illegal header names are always rejected.");
         for (String a : new String[] {"pollTime", "deferAccept", "sendfileSize", "threadPriority", "ipv6v6only",
             "unixDomainSocketParentOwner", "unixDomainSocketParentPermissions"}) {
-            reason("Connector#" + a, "C101", "Setting of the removed APR/native connector; not used by NIO.");
+            harmless("Connector#" + a, "C101", "Setting of the removed APR/native connector; not used by NIO.");
         }
         for (String a : new String[] {"AWTThreadProtection", "forkJoinCommonPoolProtection", "gcDaemonProtection",
             "ldapPoolProtection", "tokenPollerProtection", "xmlParsingProtection", "appContextProtection",
             "java2DDisposerProtection", "securityPolicyProtection", "securityLoginConfigurationProtection",
             "urlCacheProtection"}) {
-            reason("Listener#" + a, "C116",
+            harmless("Listener#" + a, "C116",
                     "JreMemoryLeakPreventionListener protection for a leak that no longer exists on Java 11+.");
         }
-        reason("Listener#useAprConnector", "C102", "Removed in 10.0; the protocol must be named explicitly.");
+        harmless("Listener#useAprConnector", "C102", "Removed in 10.0; the protocol must be named explicitly.");
         reason("Manager#persistAuthenticationNotes", "C118", "Not available in Tomcat 10.1 and later.");
-        reason("Executor#prestartminSpareThreads", "C110", "Removed: all core threads are always started.");
+        harmless("Executor#prestartminSpareThreads", "C110", "Removed: all core threads are always started.");
         reason("Context#clearReferencesObjectStreamClassCaches", "C110", "Removed in Tomcat 11.");
         reason("Valve#trimCredentials", "C122", "Removed in 11 (RFC 7617); credentials are never trimmed.");
         for (String a : new String[] {"antiJARLocking", "allowLinking", "cachingAllowed", "cacheMaxSize", "cacheTTL",
             "cacheObjectMaxSize", "aliases", "resourceOnlyServlets"}) {
             if (!a.equals("resourceOnlyServlets")) {
-                reason("Context#" + a, "C110", "Not supported on Context since Tomcat 8.0 (already ignored by "
+                harmless("Context#" + a, "C110", "Not supported on Context since Tomcat 8.0 (already ignored by "
                         + "Tomcat 9); resource settings belong on a nested Resources element.");
             }
         }
-        reason("Loader#searchExternalFirst", "C110", "Removed in Tomcat 8.0 (already ignored by Tomcat 9).");
-        reason("Realm#digest", "C110", "Not supported since Tomcat 8.5; configure a nested CredentialHandler.");
-        reason("Realm#digestEncoding", "C110", "Not supported since Tomcat 8.5; configure a nested CredentialHandler.");
+        harmless("Loader#searchExternalFirst", "C110", "Removed in Tomcat 8.0 (already ignored by Tomcat 9).");
+        harmless("Realm#digest", "C110", "Not supported since Tomcat 8.5 (already ignored); configure a nested "
+                + "CredentialHandler if passwords are stored hashed.");
+        harmless("Realm#digestEncoding", "C110", "Not supported since Tomcat 8.5 (already ignored); configure a nested "
+                + "CredentialHandler.");
     }
 
     private static void reason(String key, String ruleId, String text) {
-        REMOVAL_REASONS.put(key, new String[] {ruleId, text});
+        REMOVAL_REASONS.put(key, new String[] {ruleId, text, ""});
+    }
+
+    /** A removal that cannot change behaviour (the attribute was already ignored or its feature is gone). */
+    private static void harmless(String key, String ruleId, String text) {
+        REMOVAL_REASONS.put(key, new String[] {ruleId, text, "harmless"});
     }
 
     private final MigrationContext ctx;
@@ -298,17 +305,24 @@ public final class ServerXmlMigrator {
                     }
                 }
             } else {
-                doc.appendChild(h, "<Certificate" + attrs(moved) + " />");
+                doc.appendChild(h, openTag("Certificate", moved, 0) + " />");
             }
             finding(Rules.SSL_CERT_ON_HOSTCONFIG, Severity.WARNING, h, "Moved " + moved.keySet()
                     + " from SSLHostConfig to a nested Certificate element", true, null);
         }
     }
 
-    private static String attrs(Map<String, String> m) {
-        StringBuilder sb = new StringBuilder();
+    /**
+     * Start tag without its closing bracket. More than three attributes are put one per line, aligned under the first
+     * one; {@code depth} is the nesting level inside the generated snippet (tabs become the document's indentation).
+     */
+    private static String openTag(String name, Map<String, String> m, int depth) {
+        StringBuilder sb = new StringBuilder("<").append(name);
+        boolean wrap = m.size() > 3;
+        String cont = "\n" + "\t".repeat(depth) + " ".repeat(name.length() + 2);
+        int i = 0;
         for (Map.Entry<String, String> e : m.entrySet()) {
-            sb.append(' ').append(e.getKey()).append("=\"").append(q(e.getValue())).append('"');
+            sb.append(wrap && i++ > 0 ? cont : " ").append(e.getKey()).append("=\"").append(q(e.getValue())).append('"');
         }
         return sb.toString();
     }
@@ -372,7 +386,7 @@ public final class ServerXmlMigrator {
                         }
                     }
                 } else if (certs.isEmpty()) {
-                    doc.appendChild(existing, "<Certificate" + attrs(cert) + " />");
+                    doc.appendChild(existing, openTag("Certificate", cert, 0) + " />");
                 } else {
                     finding(Rules.SSL_LEGACY, Severity.ERROR, c, "Connector certificate attributes could not be "
                             + "assigned to one of several Certificate elements: " + cert.keySet(), false, null);
@@ -384,7 +398,7 @@ public final class ServerXmlMigrator {
                 hostAttrs.put("hostName", hostName);
             }
             hostAttrs.putAll(host);
-            String xml = "<SSLHostConfig" + attrs(hostAttrs) + ">\n  <Certificate" + attrs(cert) + " />\n"
+            String xml = openTag("SSLHostConfig", hostAttrs, 0) + ">\n\t" + openTag("Certificate", cert, 1) + " />\n"
                     + "</SSLHostConfig>";
             doc.appendChild(c, xml);
         }
@@ -509,8 +523,8 @@ public final class ServerXmlMigrator {
             } else {
                 doc.renameAttr(c, "requiredSecret", "secret");
             }
-            finding(Rules.AJP_REQUIRED_SECRET, removedInTarget ? Severity.WARNING : Severity.INFO, c,
-                    "Renamed requiredSecret to secret", true, null);
+            finding(Rules.AJP_REQUIRED_SECRET, Severity.INFO, c, "Renamed requiredSecret to secret"
+                    + (removedInTarget ? " (requiredSecret no longer exists)" : ""), true, null);
         }
         if (ctx.crossed(Rules.AJP_SECRET_REQUIRED.since()) && !c.hasAttr("secret")
                 && !c.hasAttr("secretRequired")) {
@@ -609,10 +623,10 @@ public final class ServerXmlMigrator {
         if (kind == Kind.SERVER) {
             XmlElement gnr = doc.root().child("GlobalNamingResources");
             if (gnr != null) {
-                doc.appendChild(gnr, "<Resource" + attrs(res) + " />");
+                doc.appendChild(gnr, openTag("Resource", res, 0) + " />");
             } else {
                 List<XmlElement> listeners = doc.root().children("Listener");
-                String xml = "<GlobalNamingResources>\n  <Resource" + attrs(res) + " />\n</GlobalNamingResources>";
+                String xml = "<GlobalNamingResources>\n\t" + openTag("Resource", res, 1) + " />\n</GlobalNamingResources>";
                 if (!listeners.isEmpty()) {
                     doc.insertAfter(listeners.get(listeners.size() - 1), xml);
                 } else {
@@ -628,7 +642,7 @@ public final class ServerXmlMigrator {
             if (contextEl == null) {
                 contextEl = doc.root();
             }
-            doc.appendChild(contextEl, "<Resource" + attrs(res) + " />");
+            doc.appendChild(contextEl, openTag("Resource", res, 0) + " />");
             doc.setAttr(r, "localDataSource", "true");
             where = "the Context";
         }
@@ -671,7 +685,7 @@ public final class ServerXmlMigrator {
                 contextEl = contextEl.parent();
             }
             if (contextEl != null) {
-                doc.appendChild(contextEl, "<Resource" + attrs(res) + " />");
+                doc.appendChild(contextEl, openTag("Resource", res, 0) + " />");
                 doc.setAttr(s, "localDataSource", "true");
             } else {
                 finding(Rules.JDBC_STORE, Severity.ERROR, s, "Define a DataSource named '" + ds + "' for the session "
@@ -818,6 +832,67 @@ public final class ServerXmlMigrator {
             finding(Rules.BEAN_FACTORY_FORCESTRING, Severity.INFO, r, "Removed forceString; BeanFactory now finds "
                     + "String setters automatically", true, null);
         }
+        String type = r.attr("type", "");
+        if (type.equals("javax.mail.Session") && ctx.toJakarta()) {
+            finding(Rules.MAIL_SESSION, Severity.INFO, r, "Mail session \"" + r.attr("name", "?") + "\": Tomcat "
+                    + ctx.targetVersion.line() + " creates jakarta.mail.Session objects. lib/ needs Jakarta Mail "
+                    + "classes (a JavaMail jar converted by this tool, or jakarta.mail-api with angus-mail) and "
+                    + "applications must use jakarta.mail", false, null);
+        }
+        if (isDbcpPool(r)) {
+            dbcp1Names(doc, r);
+        }
+    }
+
+    /** Whether a Resource is served by Tomcat's default DBCP 2 factory. */
+    private boolean isDbcpPool(XmlElement r) {
+        String type = r.attr("type", "");
+        if (!type.equals("javax.sql.DataSource") && !type.equals("javax.sql.XADataSource")) {
+            return false;
+        }
+        String factory = r.attr("factory");
+        if (factory == null) {
+            factory = ctx.properties.getOrDefault("javax.sql.DataSource.Factory",
+                    "org.apache.tomcat.dbcp.dbcp2.BasicDataSourceFactory");
+        }
+        return factory.trim().equals("org.apache.tomcat.dbcp.dbcp2.BasicDataSourceFactory");
+    }
+
+    private static final String[][] DBCP1_RENAMES = {{"maxActive", "maxTotal"}, {"maxWait", "maxWaitMillis"},
+            {"removeAbandoned", "removeAbandonedOnBorrow", "removeAbandonedOnMaintenance"}};
+
+    private void dbcp1Names(XmlDocument doc, XmlElement r) {
+        String name = r.attr("name", "?");
+        for (String[] rename : DBCP1_RENAMES) {
+            String old = rename[0];
+            String v = r.attr(old);
+            if (v == null) {
+                continue;
+            }
+            StringBuilder targets = new StringBuilder();
+            boolean present = false;
+            for (int i = 1; i < rename.length; i++) {
+                targets.append(i > 1 ? " and " : "").append(rename[i]);
+                present |= r.hasAttr(rename[i]);
+            }
+            if (present) {
+                doc.removeAttr(r, old);
+                finding(Rules.DBCP1_NAMES, Severity.INFO, r, "DataSource \"" + name + "\": removed " + old + "=\"" + v
+                        + "\", which DBCP 2 ignores; " + targets + " is already set", true, null);
+            } else if (ctx.options.preserveBehavior) {
+                finding(Rules.DBCP1_NAMES, Severity.WARNING, r, "DataSource \"" + name + "\": " + old + "=\"" + v
+                        + "\" is ignored by DBCP 2 (kept because of --preserve-behavior); use " + targets
+                        + " to apply it", false, null);
+            } else {
+                doc.removeAttr(r, old);
+                for (int i = 1; i < rename.length; i++) {
+                    doc.setAttr(r, rename[i], v);
+                }
+                finding(Rules.DBCP1_NAMES, Severity.WARNING, r, "DataSource \"" + name + "\": renamed " + old + "=\""
+                        + v + "\" to " + targets + ". Tomcat had been ignoring it, so the pool now really uses this "
+                        + "value instead of the DBCP 2 default; review it", true, null);
+            }
+        }
     }
 
     private void jakartaClassNames(XmlDocument doc, XmlElement e) {
@@ -880,7 +955,7 @@ public final class ServerXmlMigrator {
                     finding(Rules.SYSPROP_ATTRIBUTE, Severity.INFO, c, "Set Manager " + p.attribute + "=\"" + p.value
                             + "\" (replaces " + p.origin + ")", true, null);
                 }
-                doc.appendChild(c, "<Manager" + attrs(m) + " />");
+                doc.appendChild(c, openTag("Manager", m, 0) + " />");
             }
         }
         if (ctx.crossed(Rules.SESSION_PERSISTENCE.since())) {
@@ -929,7 +1004,8 @@ public final class ServerXmlMigrator {
                 String value = e.attr(a);
                 doc.removeAttr(e, a);
                 Rule rule = why != null ? ruleById(why[0]) : Rules.REMOVED_ATTRIBUTE;
-                finding(rule, Severity.WARNING, e, "Removed " + a + "=\"" + value + "\": " + (why != null ? why[1]
+                finding(rule, why != null && why[2].equals("harmless") ? Severity.INFO : Severity.WARNING, e,
+                        "Removed " + a + "=\"" + value + "\": " + (why != null ? why[1]
                         : "not supported by Tomcat " + ctx.targetVersion.line()), true, null);
             } else {
                 finding(Rules.UNKNOWN_ATTRIBUTE, Severity.INFO, e, "Attribute " + a + " is not documented for "

@@ -14,6 +14,7 @@ import io.github.tomcatupgrader.core.Finding.Severity;
 import io.github.tomcatupgrader.core.MigrationContext;
 import io.github.tomcatupgrader.jvm.JvmOptionMigrator;
 import io.github.tomcatupgrader.rules.Rules;
+import io.github.tomcatupgrader.util.FileUtil;
 
 /** Carries service definitions over: systemd units (and drop-ins) and Windows procrun services. */
 public final class ServiceMigrator {
@@ -58,10 +59,23 @@ public final class ServiceMigrator {
                 while (m.find()) {
                     String assignment = m.group(1) != null ? m.group(1) : m.group(2);
                     int eq = assignment.indexOf('=');
-                    if (eq > 0 && EnvScriptMigrator.isOptionsVar(assignment.substring(0, eq))) {
+                    String var = eq > 0 ? assignment.substring(0, eq) : "";
+                    if (eq > 0 && EnvScriptMigrator.isOptionsVar(var)) {
                         List<String> tokens = JvmOptionMigrator.tokenize(assignment.substring(eq + 1));
                         List<String> migrated = jvm.migrate(tokens, fileLabel, i + 1);
                         assignment = assignment.substring(0, eq + 1) + replace(String.join(" ", migrated));
+                    } else if ((var.equals("JAVA_HOME") || var.equals("JRE_HOME")) && ctx.options.javaHome != null) {
+                        String old = assignment.substring(eq + 1);
+                        String now = ctx.options.javaHome.toString();
+                        if (!old.equals(now)) {
+                            assignment = var + "=" + now;
+                            ctx.add(Rules.JAVA_HOME.finding(Severity.INFO).file(fileLabel).line(i + 1).fixed(true)
+                                    .message(var + " set to " + now + " (was " + old + ")").build());
+                        }
+                    } else if (var.equals("JAVA_HOME") || var.equals("JRE_HOME")) {
+                        ctx.add(Rules.JAVA_HOME.finding(Severity.WARNING).file(fileLabel).line(i + 1)
+                                .message(var + "=" + assignment.substring(eq + 1) + ": make sure it is Java "
+                                        + ctx.targetVersion.minimumJava() + "+ (or pass --java-home)").build());
                     } else {
                         assignment = replace(assignment);
                     }
@@ -70,12 +84,18 @@ public final class ServiceMigrator {
                 out.add("Environment=" + String.join(" ", parts));
                 continue;
             }
-            if (t.matches("^\\s*SECURITY_MANAGER\\s*=.*") || t.contains(" -security")) {
-                if (ctx.inTarget(Rules.SECURITY_MANAGER.since())) {
-                    ctx.add(Rules.SECURITY_MANAGER.finding(Severity.WARNING).file(fileLabel).line(i + 1)
-                            .message("Unit starts Tomcat with -security, which Tomcat " + ctx.targetVersion.line()
-                                    + " does not support").build());
-                }
+            if (t.startsWith("Exec") && t.matches(".*\\s-security(\\s.*)?$")
+                    && ctx.inTarget(Rules.SECURITY_MANAGER.since())) {
+                ctx.add(Rules.SECURITY_MANAGER.finding(Severity.WARNING).file(fileLabel).line(i + 1).fixed(true)
+                        .message("Removed -security: Tomcat " + ctx.targetVersion.line() + " cannot run under a "
+                                + "SecurityManager (the old catalina.policy no longer applies)").build());
+                line = line.replaceAll("\\s-security(?=\\s|$)", "");
+            }
+            if (t.startsWith("Description=") && t.contains("Tomcat " + ctx.sourceVersion.line())) {
+                line = line.replace("Tomcat " + ctx.sourceVersion.line(), "Tomcat " + ctx.targetVersion.line());
+            } else if (t.startsWith("Description=") && t.contains("Tomcat " + ctx.sourceVersion.major() + " ")) {
+                line = line.replace("Tomcat " + ctx.sourceVersion.major() + " ", "Tomcat " + ctx.targetVersion.major()
+                        + " ");
             }
             out.add(replace(line));
         }
@@ -172,6 +192,7 @@ public final class ServiceMigrator {
                         break;
                 }
             } else if (section.equals("Start") && name.equals("Mode")) {
+                // launch mode (jvm/exe/Java); the service start type lives in the SCM, not in this key
                 s.startMode = regString(val);
             } else if (section.equals("Log")) {
                 if (name.equals("Path")) {
@@ -226,6 +247,7 @@ public final class ServiceMigrator {
     private static boolean managedByServiceBat(String opt) {
         String o = opt.toLowerCase(Locale.ROOT);
         return o.startsWith("-dcatalina.home=") || o.startsWith("-dcatalina.base=") || o.startsWith("-djava.io.tmpdir=")
+                || o.startsWith("-dignore.endorsed.dirs=")
                 || o.startsWith("-djava.util.logging.manager=") || o.startsWith("-djava.util.logging.config.file=")
                 || o.startsWith("--add-opens") || o.startsWith("--add-exports") || o.startsWith("-djdk.tls.ephemeraldhkeysize")
                 || o.startsWith("-djava.protocol.handler.pkgs") || o.startsWith("-dorg.apache.catalina.security.securitylistener.umask")
@@ -237,7 +259,15 @@ public final class ServiceMigrator {
             String javaHome, String fileLabel) {
         JvmOptionMigrator jvm = new JvmOptionMigrator(ctx);
         List<String> opts = new ArrayList<>();
+        String oldHome = null;
+        String oldBase = null;
         for (String o : old.options) {
+            String l = o.toLowerCase(Locale.ROOT);
+            if (l.startsWith("-dcatalina.home=")) {
+                oldHome = o.substring(o.indexOf('=') + 1);
+            } else if (l.startsWith("-dcatalina.base=")) {
+                oldBase = o.substring(o.indexOf('=') + 1);
+            }
             if (!managedByServiceBat(o)) {
                 opts.add(o);
             }
@@ -245,7 +275,15 @@ public final class ServiceMigrator {
         List<String> migrated = jvm.migrate(opts, fileLabel, 0);
         List<String> mapped = new ArrayList<>();
         for (String o : migrated) {
-            mapped.add(replace(o));
+            // Paths of the old installation become the new one; cmd expands the variables when the script runs.
+            String m = o;
+            if (oldBase != null && !oldBase.isEmpty()) {
+                m = m.replace(oldBase, "%CATALINA_BASE%");
+            }
+            if (oldHome != null && !oldHome.isEmpty() && !oldHome.equals(oldBase)) {
+                m = m.replace(oldHome, "%CATALINA_HOME%");
+            }
+            mapped.add(replace(m));
         }
         String exe = "tomcat" + ctx.targetVersion.major() + ".exe";
         StringBuilder sb = new StringBuilder();
@@ -273,14 +311,17 @@ public final class ServiceMigrator {
         if (old.jvmSs != null) {
             upd.append(" --JvmSs ").append(old.jvmSs);
         }
-        if (old.startMode != null) {
-            upd.append(" --Startup ").append("auto".equalsIgnoreCase(old.startMode) ? "auto" : "manual");
-        }
+
         if (!mapped.isEmpty()) {
             upd.append(" ++JvmOptions \"").append(String.join(";", mapped).replace("\"", "\\\"")).append('"');
         }
         sb.append(upd).append("\r\n");
         sb.append("endlocal\r\n");
+        if (!FileUtil.isWindows()) {
+            ctx.add(Rules.WINDOWS_SERVICE.finding(Severity.WARNING).file(fileLabel).message("The service script was "
+                    + "generated on a non-Windows machine: set CATALINA_HOME, CATALINA_BASE" + (javaHome != null
+                            ? " and JAVA_HOME" : "") + " at its top to the Windows paths before running it").build());
+        }
         ctx.add(Rules.WINDOWS_SERVICE.finding(Severity.INFO).file(fileLabel).fixed(true)
                 .message("Generated an install script for service " + newName + " with " + mapped.size()
                         + " migrated JVM option(s)" + (old.jvmMx != null ? " and heap " + old.jvmMs + "/" + old.jvmMx

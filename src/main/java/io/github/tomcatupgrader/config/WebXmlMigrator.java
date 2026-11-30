@@ -238,7 +238,7 @@ public final class WebXmlMigrator {
     }
 
     private void addInitParam(XmlDocument t, XmlElement component, String n, String v) {
-        String xml = "<init-param>\n  <param-name>" + XmlDocument.escapeText(n) + "</param-name>\n  <param-value>"
+        String xml = "<init-param>\n\t<param-name>" + XmlDocument.escapeText(n) + "</param-name>\n\t<param-value>"
                 + XmlDocument.escapeText(v) + "</param-value>\n</init-param>";
         List<XmlElement> ps = component.children("init-param");
         if (!ps.isEmpty()) {
@@ -335,7 +335,7 @@ public final class WebXmlMigrator {
                     }
                 }
                 if (!exists) {
-                    String xml = "<context-param>\n  <param-name>" + p.attribute + "</param-name>\n  <param-value>"
+                    String xml = "<context-param>\n\t<param-name>" + p.attribute + "</param-name>\n\t<param-value>"
                             + XmlDocument.escapeText(p.value) + "</param-value>\n</context-param>";
                     List<XmlElement> servlets = root.children("servlet");
                     if (!servlets.isEmpty()) {

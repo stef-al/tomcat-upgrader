@@ -54,6 +54,8 @@ public final class SmokeTester {
         public final Map<String, Integer> probes = new LinkedHashMap<>();
         public final List<String> problems = new ArrayList<>();
         public Path workDir;
+        /** Exit code when the process ended before start-up completed, otherwise null. */
+        public Integer exitCode;
     }
 
     public Outcome run(Path home, Path base, Path conf) throws IOException {
@@ -71,6 +73,14 @@ public final class SmokeTester {
         }
         if (!base.equals(home) && Files.isDirectory(base.resolve("lib"))) {
             FileUtil.copyTree(base.resolve("lib"), tmp.resolve("lib"));
+        }
+        // Other directories of the base (shared/lib and similar class loader entries, relocated applications).
+        for (Path d : FileUtil.list(base)) {
+            String n = FileUtil.fileName(d);
+            if (Files.isDirectory(d) && !Files.exists(tmp.resolve(n)) && !n.equals("upgrade-report")
+                    && !java.util.Arrays.asList("bin", "conf", "lib", "logs", "temp", "work").contains(n)) {
+                FileUtil.copyTree(d, tmp.resolve(n));
+            }
         }
         for (String s : new String[] {"setenv.sh", "setenv.bat"}) {
             if (Files.isRegularFile(base.resolve("bin").resolve(s))) {
@@ -121,6 +131,7 @@ public final class SmokeTester {
                     break;
                 }
                 if (!p.isAlive()) {
+                    out.exitCode = p.exitValue();
                     break;
                 }
                 Thread.sleep(500);
@@ -332,10 +343,23 @@ public final class SmokeTester {
             }
         }
         int severe = 0;
+        Set<String> warnings = new LinkedHashSet<>();
         for (String l : lines) {
             if (l.contains(" SEVERE ") || l.startsWith("SEVERE")) {
                 severe++;
             }
+            int w = l.indexOf(" WARNING [");
+            if (w > 0 && !UNKNOWN_PROPERTY.matcher(l).find()) {
+                // "dd-MMM-yyyy HH:mm:ss.SSS WARNING [thread] logger message": keep logger and message
+                int close = l.indexOf("] ", w);
+                String m = (close > 0 ? l.substring(close + 2) : l.substring(w)).trim();
+                warnings.add(m.length() > 300 ? m.substring(0, 300) + "..." : m);
+            }
+        }
+        if (!warnings.isEmpty()) {
+            ctx.add(Rules.VERIFY.finding(Severity.INFO).file("verification log").message(warnings.size()
+                    + " distinct WARNING message(s) during the test start (compare with the old instance's log)")
+                    .detail(String.join("\n", warnings)).build());
         }
         if (severe > 0) {
             ctx.add(Rules.VERIFY.finding(Severity.WARNING).file("verification log").message(severe
@@ -349,14 +373,19 @@ public final class SmokeTester {
                     + out.startupMillis + " ms on Tomcat " + ctx.targetVersion + (ctx.targetJava != null ? " with "
                             + ctx.targetJava : "")).build());
         } else {
-            ctx.add(Rules.VERIFY.finding(Severity.ERROR).message("Migrated instance did not start within "
-                    + ctx.options.verifyTimeoutSeconds + " s; see " + tmp.resolve("logs/console.log")).build());
+            ctx.add(Rules.VERIFY.finding(Severity.ERROR).message((out.exitCode != null ? "Tomcat exited with code "
+                    + out.exitCode + " before start-up completed" : "Migrated instance did not start within "
+                    + ctx.options.verifyTimeoutSeconds + " s") + "; see " + tmp.resolve("logs/console.log")).build());
         }
         for (Map.Entry<String, Integer> e : out.probes.entrySet()) {
             int code = e.getValue();
-            Severity s = code < 0 || code >= 500 ? Severity.ERROR : code == 404 ? Severity.WARNING : Severity.INFO;
-            ctx.add(Rules.VERIFY.finding(s).fixed(s == Severity.INFO).message("GET " + e.getKey() + " -> "
-                    + (code < 0 ? "no response" : "HTTP " + code)).build());
+            // A context root without a welcome page answers 404; only requested probe paths must exist.
+            boolean requested = ctx.options.probePaths.contains(e.getKey());
+            Severity s = code < 0 || code >= 500 ? Severity.ERROR
+                    : code == 404 && requested ? Severity.WARNING : Severity.INFO;
+            ctx.add(Rules.VERIFY.finding(s).fixed(s == Severity.INFO && code != 404).message("GET " + e.getKey()
+                    + " -> " + (code < 0 ? "no response" : "HTTP " + code)
+                    + (code == 404 && !requested ? " (no welcome page at the context root)" : "")).build());
         }
         ctx.report.meta("Verification directory", tmp);
     }

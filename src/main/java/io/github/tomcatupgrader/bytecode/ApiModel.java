@@ -79,10 +79,42 @@ public final class ApiModel {
         return line;
     }
 
-    /** Whether the internal class name falls within the packages covered by this model. */
+    /**
+     * Whether the internal class name falls within the packages covered by this model: container API packages that
+     * Tomcat 9.0, 10.1 or 11.0 ship. Packages such as jakarta.servlet.jsp.jstl live in the same namespace but come
+     * from the application's own jars, so they are not judged.
+     */
     public boolean covers(String internalName) {
         String n = line.equals("9.0") ? internalName.replace("javax/", "jakarta/") : internalName;
-        return Namespaces.isContainerApi(n) && !n.startsWith("jakarta/annotation/processing");
+        if (!Namespaces.isContainerApi(n) || n.startsWith("jakarta/annotation/processing")) {
+            return false;
+        }
+        int slash = n.lastIndexOf('/');
+        return slash > 0 && knownPackages().contains(n.substring(0, slash));
+    }
+
+    private static Set<String> knownPackages;
+
+    /** Packages (jakarta form) of every bundled model. */
+    private static synchronized Set<String> knownPackages() {
+        if (knownPackages == null) {
+            Set<String> s = new HashSet<>();
+            for (String l : new String[] {"9.0", "10.1", "11.0"}) {
+                ApiModel m = forLine(l);
+                if (m == null) {
+                    continue;
+                }
+                for (String c : m.supertypes.keySet()) {
+                    int slash = c.lastIndexOf('/');
+                    if (slash > 0) {
+                        s.add(l.equals("9.0") ? c.substring(0, slash).replace("javax/", "jakarta/")
+                                : c.substring(0, slash));
+                    }
+                }
+            }
+            knownPackages = s;
+        }
+        return knownPackages;
     }
 
     public boolean hasClass(String internalName) {

@@ -1,0 +1,278 @@
+#!/bin/bash
+# End-to-end tests: builds the synthetic fixtures and runs every command of the tool against them, checking the
+# migrated files, the reports and - with real Tomcat distributions - that the migrated instances start and serve the
+# test applications.
+#
+#   run-e2e.sh WORK_DIR [SCENARIO...]
+#
+# Environment:
+#   TC9_HOME, TC101_HOME, TC11_HOME   stock Apache Tomcat 9.0.x, 10.1.x and 11.0.x distributions (required)
+#   TC9_NEW_HOME, TC101_NEW_HOME       newer patch releases of 9.0 and 10.1 for the minor-upgrade scenarios (optional)
+#   TARGET_JAVA                        JDK 17+ home used for the migrated instances (default: JDK 21 in /usr/lib/jvm)
+#   TCU                                command that runs the tool (default: java -jar target/tomcat-upgrader-*-all.jar)
+#   JARS_DIR                           third-party jars for the fixtures (see make-fixtures.sh)
+#
+# Scenarios: tarball101 tarball11 split11 debian windows container source springboot minor9 minor101 (default: all)
+set -uo pipefail
+
+WORK=${1:?usage: run-e2e.sh WORK_DIR [SCENARIO...]}
+shift
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$HERE/../../.." && pwd)
+mkdir -p "$WORK"
+WORK=$(cd "$WORK" && pwd)
+FX="$WORK/fx"
+OUT="$WORK/out"
+: "${TC9_HOME:?}" "${TC101_HOME:?}" "${TC11_HOME:?}"
+TARGET_JAVA=${TARGET_JAVA:-/usr/lib/jvm/java-21-openjdk-amd64}
+if [ -z "${TCU:-}" ]; then
+    JAR=$(ls "$ROOT"/target/tomcat-upgrader-*-all.jar 2>/dev/null | head -1)
+    [ -n "$JAR" ] || { echo "build the jar first (./build.sh)" >&2; exit 1; }
+    TCU="java -jar $JAR"
+fi
+SCENARIOS=${*:-tarball101 tarball11 split11 debian windows container source springboot minor9 minor101}
+
+PASS=0
+FAIL=0
+FAILED=()
+check() { # description command...
+    local d=$1
+    shift
+    if "$@" >/dev/null 2>&1; then
+        PASS=$((PASS + 1))
+        echo "  ok    $d"
+    else
+        FAIL=$((FAIL + 1))
+        FAILED+=("$CURRENT: $d")
+        echo "  FAIL  $d"
+    fi
+}
+has() { grep -q -- "$2" "$1"; }
+lacks() { [ -f "$1" ] && ! grep -q -- "$2" "$1"; }
+active_lacks() { [ -f "$1" ] && ! grep -v '^\s*#' "$1" | grep -v '^\s*rem ' | grep -q -- "$2"; }
+exists() { [ -e "$1" ]; }
+absent() { [ ! -e "$1" ]; }
+strip_xml_comments() { python3 -I -c 'import re,sys; sys.stdout.write(re.sub(r"<!--.*?-->", "", sys.stdin.read(), flags=re.S))'; }
+xml_lacks() { [ -f "$1" ] && ! strip_xml_comments < "$1" | grep -q -- "$2"; }
+zip_has() { unzip -p "$1" "$2" | grep -q -- "$3"; }
+zip_lacks_active() { ! unzip -p "$1" "$2" | strip_xml_comments | grep -q -- "$3"; }
+rc_is() { [ "$RC" = "$1" ]; }
+tcu() { # runs the tool, keeps its exit code in RC and its output in $OUT/<scenario>.log
+    $TCU "$@" > "$OUT/$CURRENT.log" 2>&1
+    RC=$?
+}
+want() { [[ " $SCENARIOS " == *" $1 "* ]]; }
+
+echo "== building fixtures"
+TC9_HOME=$TC9_HOME TC101_HOME=$TC101_HOME "$HERE/make-fixtures.sh" "$FX" > "$WORK/fixtures.log" 2>&1 \
+    || { echo "fixture build failed, see $WORK/fixtures.log" >&2; exit 1; }
+rm -rf "$OUT"
+mkdir -p "$OUT"
+
+PROBES="--probe /legacy-shop/hello --probe /legacy-shop/index.jsp --probe /legacy-shop/codec --probe /reports/db
+        --probe /reports/index.jsp --probe /external/ping --probe /static-site/css/site.css"
+
+if want tarball101; then
+    CURRENT=tarball101
+    echo "== $CURRENT: Tomcat 9 tarball -> 10.1"
+    O="$OUT/$CURRENT"
+    tcu migrate --source "$FX/tc9-tarball" --output "$O" --target-home "$TC101_HOME" --java-home "$TARGET_JAVA" \
+        --verify $PROBES
+    R="$O/upgrade-report/migration-report.md"
+    check "exit code 2 (open errors: removed Servlet APIs)" rc_is 2
+    check "migrated instance started" has "$R" "Migrated instance started"
+    for p in /legacy-shop/hello /legacy-shop/index.jsp /legacy-shop/codec /reports/db /reports/index.jsp /external/ping \
+        /static-site/css/site.css; do
+        check "GET $p -> 200" has "$R" "GET $p -> HTTP 200"
+    done
+    check "removed Servlet API calls reported" has "$R" "isRequestedSessionIdFromUrl"
+    check "bundled javax.servlet-api not reported as API use" lacks "$R" "javax.servlet-api-4.0.1.jar!javax.servlet.AsyncEvent"
+    S="$O/conf/server.xml"
+    check "APR connector replaced" lacks "$S" "Http11AprProtocol"
+    check "SSL attributes moved to SSLHostConfig" has "$S" "<SSLHostConfig"
+    check "PEM certificate kept" has "$S" 'certificateKeyFile="${catalina.base}/conf/tls/localhost-key.pem"'
+    check "AJP requiredSecret renamed" has "$S" 'secret="s3cr3t-ajp"'
+    check "JDBCRealm replaced" has "$S" "DataSourceRealm"
+    check "access log %D kept in milliseconds" has "$S" '%{ms}T'
+    check "ALLOW_BACKSLASH became allowBackslash" has "$S" 'allowBackslash="true"'
+    check "jvmRoute moved to Engine" has "$S" 'jvmRoute="node1"'
+    check "context.xml: Rfc6265CookieProcessor" has "$O/conf/context.xml" "Rfc6265CookieProcessor"
+    check "context.xml: DBCP 2 names" has "$O/conf/context.xml" 'maxTotal="20"'
+    check "context.xml: jakarta.mail.Session" has "$O/conf/context.xml" "jakarta.mail.Session"
+    check "catalina.properties keeps app.env" has "$O/conf/catalina.properties" "app.env=prod"
+    check "catalina.properties keeps jarsToSkip addition" has "$O/conf/catalina.properties" "hsqldb-\*.jar"
+    check "logging.properties keeps maxDays = 30" has "$O/conf/logging.properties" "maxDays = 30"
+    check "web.xml keeps listings=true" has "$O/conf/web.xml" "<param-value>true</param-value>"
+    check "web.xml: STRICT_WHITESPACE became strictWhitespace" has "$O/conf/web.xml" "strictWhitespace"
+    check "shared.loader directory migrated" exists "$O/shared/lib/commons-lang3.jar"
+    check "setenv.sh: CMS removed" active_lacks "$O/bin/setenv.sh" "UseConcMarkSweepGC"
+    check "setenv.sh: GC logging converted" has "$O/bin/setenv.sh" "Xlog:gc\*:file="
+    check "setenv.sh: JAVA_HOME updated" has "$O/bin/setenv.sh" "JAVA_HOME=$TARGET_JAVA"
+    check "setenv.sh: CATALINA_LOGGING_CONFIG" has "$O/bin/setenv.sh" "CATALINA_LOGGING_CONFIG="
+    check "custom valve converted" has "$R" "Converted custom-valve.jar"
+    check "external application relocated" exists "$O/external-apps/external.war"
+    check "legacy-shop converted to jakarta" zip_has "$O/webapps/legacy-shop.war" "WEB-INF/web.xml" "web-app"
+    check "manager customization kept" has "$O/webapps/manager/META-INF/context.xml" "10.1.0.0/16"
+fi
+
+if want tarball11; then
+    CURRENT=tarball11
+    echo "== $CURRENT: Tomcat 9 tarball -> 11.0"
+    O="$OUT/$CURRENT"
+    tcu migrate --source "$FX/tc9-tarball" --output "$O" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" \
+        --verify $PROBES
+    R="$O/upgrade-report/migration-report.md"
+    check "exit code 2" rc_is 2
+    check "migrated instance started" has "$R" "Migrated instance started"
+    check "GET /legacy-shop/index.jsp -> 200 (JSTL 1.2 converted)" has "$R" "GET /legacy-shop/index.jsp -> HTTP 200"
+    check "GET /reports/db -> 200" has "$R" "GET /reports/db -> HTTP 200"
+    check "codec failure predicted (Base64 removed in 11)" has "$R" "org.apache.tomcat.util.codec.binary.Base64"
+    check "codec fails at runtime as predicted" has "$R" "GET /legacy-shop/codec -> HTTP 500"
+    check "catalina.policy dropped" absent "$O/conf/catalina.policy"
+    check "rejectIllegalHeader removed" lacks "$O/conf/server.xml" "rejectIllegalHeader"
+    check "FailedRequestFilter commented out in the app" zip_lacks_active "$O/webapps/legacy-shop.war" \
+        "WEB-INF/web.xml" "FailedRequestFilter"
+    check "xssProtectionEnabled commented out" zip_lacks_active "$O/webapps/legacy-shop.war" "WEB-INF/web.xml" \
+        "xssProtectionEnabled"
+fi
+
+if want split11; then
+    CURRENT=split11
+    echo "== $CURRENT: Tomcat 10.1 with separate CATALINA_BASE -> 11.0"
+    O="$OUT/$CURRENT"
+    tcu migrate --source "$FX/tc101-home" --source-base "$FX/tc101-base" --output "$O" --target-home "$TC11_HOME" \
+        --java-home "$TARGET_JAVA" --systemd-unit "$FX/tc101.service" --verify --probe /modern-api/status
+    R="$O/upgrade-report/migration-report.md"
+    check "migrated instance started" has "$R" "Migrated instance started"
+    check "GET /modern-api/status -> 200" has "$R" "GET /modern-api/status -> HTTP 200"
+    check "target CATALINA_HOME not written to" absent "$TC11_HOME/lib/custom-valve.jar"
+    check "allowHostHeaderMismatch removed" lacks "$O/conf/server.xml" "allowHostHeaderMismatch"
+    check "WebdavFixFilter removed from the app" xml_lacks "$O/webapps/modern-api/WEB-INF/web.xml" "WebdavFixFilter"
+    check "server push reported" has "$R" "newPushBuilder"
+    check "unit: -security removed" lacks "$O/systemd/tc101.service" "-security"
+    check "unit: JAVA_HOME updated" has "$O/systemd/tc101.service" "JAVA_HOME=$TARGET_JAVA"
+    check "unit: UseParallelOldGC replaced" has "$O/systemd/tc101.service" "UseParallelGC"
+    check "setenv: UseBiasedLocking removed" active_lacks "$O/bin/setenv.sh" "UseBiasedLocking"
+fi
+
+if want debian; then
+    CURRENT=debian
+    echo "== $CURRENT: Debian tomcat9 package layout -> tomcat10 (10.1)"
+    O="$OUT/$CURRENT"
+    tcu migrate --source "$FX/debian-root/var/lib/tomcat9" --output "$O" --target-home "$TC101_HOME" \
+        --java-home "$TARGET_JAVA" --verify
+    R="$O/upgrade-report/migration-report.md"
+    check "migrated instance started" has "$R" "Migrated instance started"
+    check "staged /etc/tomcat10/server.xml" exists "$O/etc/tomcat10/server.xml"
+    check "staged /etc/default/tomcat10" exists "$O/etc/default/tomcat10"
+    check "apply.sh written" exists "$O/apply.sh"
+    check "default file: CMS removed" active_lacks "$O/etc/default/tomcat10" "UseConcMarkSweepGC"
+    check "drop-in carried over" exists "$O/etc/systemd/system/tomcat10.service.d/override.conf"
+    check "drop-in paths renamed" has "$O/etc/systemd/system/tomcat10.service.d/override.conf" "/var/lib/tomcat10/"
+    check "vendor unit not staged" absent "$O/lib/systemd/system/tomcat10.service"
+    check "manager descriptor points to tomcat10-admin" has "$O/etc/tomcat10/Catalina/localhost/manager.xml" \
+        "/usr/share/tomcat10-admin/manager"
+    check "local policy fragment paths renamed" has "$O/etc/tomcat10/policy.d/50local.policy" "/var/lib/tomcat10/"
+    check "packaged policy fragment left to the package" absent "$O/etc/tomcat10/policy.d/03catalina.policy"
+fi
+
+if want windows; then
+    CURRENT=windows
+    echo "== $CURRENT: Tomcat 9 Windows service -> 11.0"
+    O="$OUT/$CURRENT"
+    tcu migrate --source "$FX/tc9-windows" --output "$O" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" \
+        --windows-service-export "$FX/tomcat9-service.reg"
+    S="$O/bin/install-service-Tomcat11.bat"
+    check "service script written" exists "$S"
+    check "service script updates Tomcat11" has "$S" "//US//Tomcat11"
+    check "service heap carried over" has "$S" "--JvmMx 1024"
+    check "service options: MaxPermSize removed" lacks "$S" "MaxPermSize"
+    check "service options: old paths mapped" has "$S" '%CATALINA_BASE%\\logs\\gc.log'
+    check "setenv.bat: GC logging converted" has "$O/bin/setenv.bat" "Xlog:gc"
+fi
+
+if want container; then
+    CURRENT=container
+    echo "== $CURRENT: Dockerfile and Kubernetes manifests -> 11.0"
+    O="$OUT/$CURRENT"
+    tcu container --dockerfile "$FX/docker/Dockerfile" --k8s "$FX/docker/k8s" --k8s "$FX/docker/chart" \
+        --output "$O" --target 11.0 --docker-java 21
+    check "FROM updated" has "$O/docker/Dockerfile" "FROM tomcat:11.0"
+    check "Dockerfile JVM options migrated" lacks "$O/docker/Dockerfile" "UseConcMarkSweepGC"
+    check "copied server.xml migrated" lacks "$O/docker/conf/server.xml" "Http11AprProtocol"
+    check "copied WAR converted" zip_has "$O/docker/target/shop.war" "META-INF/context.xml" "Rfc6265"
+    check "deployment image updated" has "$O/docker/k8s/deployment.yaml" "image: tomcat:11.0"
+    check "embedded context.xml migrated" has "$O/docker/k8s/deployment.yaml" "Rfc6265CookieProcessor"
+    check "Helm values tag updated" has "$O/docker/chart/values.yaml" 'tag: "11.0'
+fi
+
+if want source; then
+    CURRENT=source
+    echo "== $CURRENT: Maven, Gradle and Spring Boot projects -> 11.0"
+    tcu source --project "$FX/projects/maven-war" --output "$OUT/maven-war" --target 11.0
+    P="$OUT/maven-war"
+    check "pom: servlet API 6.1" has "$P/pom.xml" "<artifactId>jakarta.servlet-api</artifactId>"
+    check "pom: JSTL 3 implementation added" has "$P/pom.xml" "org.glassfish.web"
+    check "pom: Java 17" has "$P/pom.xml" "<maven.compiler.source>17<"
+    check "pom: tomcat.version" has "$P/pom.xml" "<tomcat.version>11.0"
+    check "sources use jakarta" has "$P/src/main/java/com/example/shop/HelloServlet.java" "import jakarta.servlet"
+    check "encodeUrl fixed" has "$P/src/main/java/com/example/shop/LegacyApiServlet.java" "encodeURL("
+    check "web.xml: Servlet 6.1 schema" has "$P/src/main/webapp/WEB-INF/web.xml" 'version="6.1"'
+    check "web.xml: FailedRequestFilter commented out" xml_lacks "$P/src/main/webapp/WEB-INF/web.xml" \
+        "FailedRequestFilter"
+    tcu source --project "$FX/projects/gradle-war" --output "$OUT/gradle-war" --target 11.0
+    check "gradle: jakarta servlet API" has "$OUT/gradle-war/build.gradle" "jakarta.servlet:jakarta.servlet-api:6.1.0"
+    check "gradle: Java 17" has "$OUT/gradle-war/build.gradle" "sourceCompatibility = '17'"
+    tcu source --project "$FX/projects/boot2" --output "$OUT/boot2" --target 11.0 --spring-boot-version 4.0.0
+    check "boot: parent 4.0.0" has "$OUT/boot2/pom.xml" "<version>4.0.0</version>"
+    check "boot: jakarta.validation" has "$OUT/boot2/src/main/java/com/example/boot/OrdersApplication.java" \
+        "import jakarta.validation"
+fi
+
+if want springboot; then
+    CURRENT=springboot
+    echo "== $CURRENT: embedded Tomcat patch upgrade in an executable jar"
+    O="$OUT/$CURRENT"
+    mkdir -p "$O"
+    tcu springboot --jar "$FX/boot/orders-service.jar" --target "$(ls "$FX/boot/embed" | sed -n 's/tomcat-embed-core-\(.*\)\.jar/\1/p')" \
+        --output "$O/orders-service.jar" --embed-jars-dir "$FX/boot/embed" --report-dir "$O/report"
+    check "exit code 0" rc_is 0
+    check "embedded Tomcat replaced" sh -c "unzip -l '$O/orders-service.jar' | grep -q 'tomcat-embed-core-10.1.[0-9]*.jar' && ! unzip -l '$O/orders-service.jar' | grep -q 'tomcat-embed-core-10.1.20.jar'"
+    check "nested jars stored uncompressed" sh -c "unzip -v '$O/orders-service.jar' | grep 'BOOT-INF/lib/tomcat-embed-core' | grep -q Stored"
+    check "classpath.idx updated" sh -c "unzip -p '$O/orders-service.jar' BOOT-INF/classpath.idx | grep -qv 10.1.20"
+fi
+
+if want minor9 && [ -n "${TC9_NEW_HOME:-}" ]; then
+    CURRENT=minor9
+    echo "== $CURRENT: Tomcat 9 patch upgrade"
+    O="$OUT/$CURRENT"
+    tcu migrate --source "$FX/tc9-tarball" --output "$O" --target-home "$TC9_NEW_HOME" --verify $PROBES
+    R="$O/upgrade-report/migration-report.md"
+    check "minor upgrade detected" has "$R" "Upgrade type | minor"
+    check "applications copied, not converted" zip_has "$O/webapps/legacy-shop.war" "WEB-INF/web.xml" \
+        "xmlns.jcp.org"
+    check "server.xml keeps the APR connector settings" has "$O/conf/server.xml" "SSLCertificateFile"
+    check "setenv.sh JVM options untouched without --java-home" has "$O/bin/setenv.sh" "UseConcMarkSweepGC"
+    check "catalina.properties customizations kept" has "$O/conf/catalina.properties" "app.env=prod"
+    check "security fixes listed" has "$R" "CVE-"
+fi
+
+if want minor101 && [ -n "${TC101_NEW_HOME:-}" ]; then
+    CURRENT=minor101
+    echo "== $CURRENT: Tomcat 10.1 patch upgrade with separate CATALINA_BASE"
+    O="$OUT/$CURRENT"
+    tcu migrate --source "$FX/tc101-home" --source-base "$FX/tc101-base" --output "$O" --target-home "$TC101_NEW_HOME" \
+        --java-home "$TARGET_JAVA" --verify --probe /modern-api/status
+    R="$O/upgrade-report/migration-report.md"
+    check "minor upgrade detected" has "$R" "Upgrade type | minor"
+    check "migrated instance started" has "$R" "Migrated instance started"
+    check "GET /modern-api/status -> 200" has "$R" "GET /modern-api/status -> HTTP 200"
+    check "header validation attributes kept (still supported in 10.1)" has "$O/conf/server.xml" "rejectIllegalHeader"
+fi
+
+echo
+echo "== $PASS passed, $FAIL failed"
+for f in "${FAILED[@]:-}"; do
+    [ -n "$f" ] && echo "   FAILED: $f"
+done
+[ "$FAIL" -eq 0 ]

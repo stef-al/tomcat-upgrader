@@ -4,9 +4,11 @@ A single-jar command-line tool that moves applications from Apache Tomcat 9.0 to
 11.0). It upgrades the whole stack: the Tomcat installation with its configuration and customizations, the deployed
 applications and libraries, application source code, Spring Boot executables and container images.
 
-> **Status:** under active development. The engine is complete; end-to-end tests against real Tomcat 9.0, 10.1 and
-> 11.0 distributions, minor (patch-level) upgrades, unit tests and full documentation are being added. So far the
-> jar has been built with `build.sh`; the Maven build is provided but has not been run yet.
+> **Status:** under active development. Cross-line upgrades (9.0 to 10.1/11.0, 10.1 to 11.0) pass the end-to-end
+> suite in `src/test/e2e` against Tomcat 9.0, 10.1 and 11.0 distributions: tarball, separate `CATALINA_BASE`,
+> Debian package layout, Windows service, containers, source projects and Spring Boot jars. Minor (patch-level)
+> upgrades, unit tests and full documentation are being added. The jar has been built with `build.sh`; the Maven
+> build is provided but has not been run yet.
 
 ## What it does
 

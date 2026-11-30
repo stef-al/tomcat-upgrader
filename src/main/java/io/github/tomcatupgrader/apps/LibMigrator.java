@@ -116,17 +116,66 @@ public final class LibMigrator {
         }
     }
 
-    /** Reports class loader entries in catalina.properties that point outside the installation. */
-    public void checkExternalLoaderPaths(String catalinaProperties, Path base, Path home) {
+    /**
+     * Handles the class loader entries of catalina.properties: extra directories below CATALINA_BASE or
+     * CATALINA_HOME (shared/lib, lib/ext, ...) are migrated like lib/; entries outside the installation are reported.
+     *
+     * @param ownsHome whether the new CATALINA_HOME was created by this run (otherwise it is not written to)
+     */
+    public void migrateLoaderPaths(String catalinaProperties, Path srcBase, Path srcHome, Path outBase, Path outHome,
+            boolean ownsHome) throws IOException {
         PropertiesFile p = PropertiesFile.parse(catalinaProperties);
+        java.util.Set<Path> done = new java.util.HashSet<>();
         for (String key : new String[] {"common.loader", "server.loader", "shared.loader"}) {
             String v = p.get(key);
             if (v == null) {
                 continue;
             }
             for (String item : PropertiesFile.listItems(v)) {
-                String raw = item.replace("\"", "");
-                if (raw.contains("${catalina.base}") || raw.contains("${catalina.home}")) {
+                String raw = item.replace("\"", "").trim();
+                boolean inBase = raw.startsWith("${catalina.base}");
+                boolean inHome = raw.startsWith("${catalina.home}");
+                if (inBase || inHome) {
+                    String rel = raw.substring("${catalina.base}".length()).replace('\\', '/');
+                    while (rel.startsWith("/")) {
+                        rel = rel.substring(1);
+                    }
+                    String jar = null;
+                    if (rel.endsWith("*.jar")) {
+                        rel = rel.substring(0, rel.length() - 5);
+                    } else if (rel.endsWith(".jar")) {
+                        int slash = rel.lastIndexOf('/');
+                        jar = rel.substring(slash + 1);
+                        rel = slash < 0 ? "" : rel.substring(0, slash);
+                    }
+                    while (rel.endsWith("/")) {
+                        rel = rel.substring(0, rel.length() - 1);
+                    }
+                    if (rel.isEmpty() || rel.equals("lib")) {
+                        continue; // the regular lib/ migration covers these
+                    }
+                    Path srcRoot = inBase ? srcBase : srcHome;
+                    Path src = srcRoot.resolve(rel).normalize();
+                    if (!src.startsWith(srcRoot) || !Files.isDirectory(src) || !done.add(src.resolve(jar == null ? "" : jar))) {
+                        continue;
+                    }
+                    boolean toBase = inBase || !ownsHome;
+                    Path dest = (toBase ? outBase : outHome).resolve(rel);
+                    String label = (inBase ? "CATALINA_BASE/" : "CATALINA_HOME/") + rel;
+                    if (jar != null) {
+                        if (Files.isRegularFile(src.resolve(jar))) {
+                            migrateJar(src.resolve(jar), dest.resolve(jar), label + "/" + jar);
+                        }
+                    } else {
+                        migrate(src, dest, label);
+                        looseClasses(src, label);
+                    }
+                    ctx.add(Rules.LIB_EXTERNAL.finding(Severity.INFO).file("conf/catalina.properties").fixed(!ctx.options.dryRun)
+                            .message((ctx.options.dryRun ? "Would migrate " : "Migrated ") + key + " entry " + raw
+                                    + (inHome && !ownsHome ? " into the new CATALINA_BASE (the new CATALINA_HOME is "
+                                            + "not written to; change the entry to ${catalina.base}/" + rel + ")"
+                                            : ""))
+                            .build());
                     continue;
                 }
                 String path = ctx.resolve(raw);
@@ -154,6 +203,27 @@ public final class LibMigrator {
                                         + "new lib/ directory first)" : "; check its jars for javax usage"))
                         .build());
             }
+        }
+    }
+
+    /** Class files lying in a class loader directory are copied as they are; javax ones need conversion. */
+    private void looseClasses(Path dir, String label) throws IOException {
+        List<Path> javax = new ArrayList<>();
+        for (Path f : FileUtil.walkFiles(dir)) {
+            if (f.toString().endsWith(".class")) {
+                java.util.regex.Pattern profile = Namespaces.profile(ctx.options.profile);
+                for (String ref : io.github.tomcatupgrader.bytecode.ClassFile.parse(Files.readAllBytes(f)).classRefs()) {
+                    if (Namespaces.usesJavax(ref, profile)) {
+                        javax.add(f);
+                        break;
+                    }
+                }
+            }
+        }
+        if (!javax.isEmpty() && ctx.toJakarta()) {
+            ctx.add(Rules.LIB_CONVERTED.finding(Severity.ERROR).file(label).message(javax.size() + " class file(s) use "
+                    + "javax APIs and were copied unchanged; convert the directory with 'tomcat-upgrader convert "
+                    + "--in <dir> --out <dir>' or package them as a jar").build());
         }
     }
 }

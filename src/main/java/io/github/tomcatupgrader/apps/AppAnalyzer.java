@@ -177,9 +177,13 @@ public final class AppAnalyzer {
         Map<String, Set<String>> push = new LinkedHashMap<>();
         Map<String, Set<String>> internal = new LinkedHashMap<>();
         Map<String, Set<String>> internalMissing = new LinkedHashMap<>();
+        Set<String> ignoredJars = ignoredJars(r);
         for (int i = 0; i < r.memberRefs.size(); i++) {
             ClassFile.MemberRef m = r.memberRefs.get(i);
             String origin = r.memberRefOrigins.get(i);
+            if (ignoredJars.contains(jarOf(origin))) {
+                continue;
+            }
             ClassFile.MemberRef n = normalize ? new ClassFileRef(m).jakarta() : m;
             if (model != null) {
                 ApiModel.Status st = model.check(n);
@@ -195,6 +199,9 @@ public final class AppAnalyzer {
         for (Map.Entry<String, String> c : r.classRefs.entrySet()) {
             String cls = normalize ? Namespaces.toJakarta(c.getKey()) : c.getKey();
             String origin = c.getValue();
+            if (ignoredJars.contains(jarOf(origin))) {
+                continue;
+            }
             if (model != null && model.checkClass(cls) == ApiModel.Status.MISSING_CLASS) {
                 removed.computeIfAbsent(cls.replace('/', '.'), k -> new LinkedHashSet<>()).add(origin);
             }
@@ -209,11 +216,35 @@ public final class AppAnalyzer {
         }
         if (!removed.isEmpty()) {
             sum.removedApiUses = removed.size();
-            ctx.add(Rules.APP_REMOVED_API.finding(Severity.ERROR).file(label).message(removed.size() + " API member(s) "
-                    + "used by the application do not exist in Tomcat " + ctx.targetVersion.line() + " (fails at "
-                    + "runtime with NoSuchMethodError/NoClassDefFoundError); change the code or upgrade the library")
-                    .detail(describe(removed)).build());
-            risk += 3;
+            // Split by origin: the application's own classes must be changed, libraries must be upgraded.
+            Map<String, Map<String, Set<String>>> byJar = new LinkedHashMap<>();
+            for (Map.Entry<String, Set<String>> e : removed.entrySet()) {
+                for (String origin : e.getValue()) {
+                    String jar = jarOf(origin);
+                    byJar.computeIfAbsent(jar == null ? "" : jar, k -> new LinkedHashMap<>())
+                            .computeIfAbsent(e.getKey(), k -> new LinkedHashSet<>()).add(origin);
+                }
+            }
+            Map<String, Set<String>> own = byJar.remove("");
+            if (own != null) {
+                ctx.add(Rules.APP_REMOVED_API.finding(Severity.ERROR).file(label).message(own.size() + " API "
+                        + "member(s) used by the application's own classes do not exist in Tomcat "
+                        + ctx.targetVersion.line() + " (NoSuchMethodError/NoClassDefFoundError when reached); "
+                        + "change the code").detail(describe(own)).build());
+                risk += 3;
+            }
+            for (Map.Entry<String, Map<String, Set<String>>> e : byJar.entrySet()) {
+                ArchiveScanner.JarInfo j = jarInfo(r, e.getKey());
+                Libraries.Advice a = j == null ? null : Libraries.adviceFor(j);
+                String name = e.getKey().substring(e.getKey().lastIndexOf('/') + 1);
+                ctx.add(Rules.APP_REMOVED_API.finding(Severity.WARNING).file(label + "!" + e.getKey()).message(name
+                        + " uses " + e.getValue().size() + " API member(s) that Tomcat " + ctx.targetVersion.line()
+                        + " no longer has; those code paths fail when reached. Upgrade the library"
+                        + (a != null ? " to " + a.jakartaRelease : " to a release built for Jakarta EE "
+                                + ctx.targetVersion.eeLevel()))
+                        .detail(describe(e.getValue())).build());
+                risk += 1;
+            }
         }
         if (!push.isEmpty()) {
             ctx.add(Rules.APP_PUSH.finding(Severity.WARNING).file(label).message("Uses HTTP/2 server push; "
@@ -233,6 +264,35 @@ public final class AppAnalyzer {
             risk++;
         }
         return risk;
+    }
+
+    /** The jar part of an origin ("WEB-INF/lib/x.jar!com.Foo"), or null for the archive's own classes. */
+    private static String jarOf(String origin) {
+        int bang = origin.indexOf('!');
+        return bang < 0 ? null : origin.substring(0, bang);
+    }
+
+    private static ArchiveScanner.JarInfo jarInfo(ArchiveScanner.Result r, String path) {
+        for (ArchiveScanner.JarInfo j : r.jars) {
+            if (j.path.equals(path)) {
+                return j;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Jars whose classes Tomcat never runs: bundled Servlet/JSP/EL/WebSocket API jars (the container's own copies
+     * win) and Spring Boot's lib-provided folder.
+     */
+    private static Set<String> ignoredJars(ArchiveScanner.Result r) {
+        Set<String> s = new java.util.HashSet<>();
+        for (ArchiveScanner.JarInfo j : r.jars) {
+            if (Libraries.isContainerJar(j) || j.path.startsWith("WEB-INF/lib-provided/")) {
+                s.add(j.path);
+            }
+        }
+        return s;
     }
 
     private static boolean fromBundledTomcatJar(ArchiveScanner.Result r, String origin) {

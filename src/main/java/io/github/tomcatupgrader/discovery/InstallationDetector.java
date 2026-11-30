@@ -21,9 +21,15 @@ import io.github.tomcatupgrader.util.Log;
 /** Works out CATALINA_HOME, CATALINA_BASE, version and layout of an existing installation. */
 public final class InstallationDetector {
 
-    private static final Pattern DEBIAN_HOME = Pattern.compile(".*/usr/share/(tomcat\\d+)$");
-    private static final Pattern DEBIAN_ETC = Pattern.compile(".*/etc/(tomcat\\d+)$");
-    private static final Pattern DEBIAN_VARLIB = Pattern.compile(".*/var/lib/(tomcat\\d+)$");
+    private static final Pattern DEBIAN_HOME = Pattern.compile("(.*)/usr/share/(tomcat\\d+)$");
+    private static final Pattern DEBIAN_ETC = Pattern.compile("(.*)/etc/(tomcat\\d+)$");
+    private static final Pattern DEBIAN_VARLIB = Pattern.compile("(.*)/var/lib/(tomcat\\d+)$");
+    private static final Pattern RPM_ANY = Pattern.compile("(.*)/(?:usr/share|etc|var/lib)/tomcat$");
+
+    /** The filesystem root a matched distro path lives under ("/" unless it is inside an image or chroot). */
+    private static Path root(String prefix) {
+        return prefix == null || prefix.isEmpty() ? Paths.get("/") : Paths.get(prefix);
+    }
     private static final Pattern RELEASE_NOTES = Pattern.compile("Apache Tomcat Version (\\d+\\.\\d+\\.\\d+(?:-M\\d+)?)");
     private static final Pattern JAVA_HOME_LINE = Pattern.compile(
             "^\\s*(?:export\\s+|set\\s+\"?)?(?:JAVA_HOME|JRE_HOME)=\"?([^\"\\s]+)\"?", Pattern.MULTILINE);
@@ -40,22 +46,48 @@ public final class InstallationDetector {
         TomcatInstallation t = new TomcatInstallation();
 
         // A conf directory was given (e.g. /etc/tomcat9): derive the base from it.
+        String startPath = start.toString().replace('\\', '/');
         if (Files.isRegularFile(start.resolve("server.xml")) && !Files.isDirectory(start.resolve("conf"))) {
-            Matcher m = DEBIAN_ETC.matcher(start.toString().replace('\\', '/'));
-            Path guessBase = m.matches() ? Paths.get("/var/lib/" + m.group(1)) : start.getParent();
+            Matcher m = DEBIAN_ETC.matcher(startPath);
+            if (m.matches()) {
+                t.root = root(m.group(1));
+            }
+            Path guessBase = m.matches() ? t.root.resolve("var/lib/" + m.group(2)) : start.getParent();
             t.conf = start;
             t.base = Files.isDirectory(guessBase) ? guessBase : start.getParent();
         } else {
             t.base = start;
             t.conf = start.resolve("conf");
+            Matcher m = DEBIAN_VARLIB.matcher(startPath);
+            Matcher r = RPM_ANY.matcher(startPath);
+            if (m.matches()) {
+                t.root = root(m.group(1));
+                // conf is a symlink to /etc/tomcatN; inside an image it must resolve below the image's root
+                Path etc = t.root.resolve("etc/" + m.group(2));
+                if (!t.root.equals(Paths.get("/")) && Files.isRegularFile(etc.resolve("server.xml"))) {
+                    t.conf = etc;
+                }
+            } else if (r.matches()) {
+                t.root = root(r.group(1));
+                Path etc = t.root.resolve("etc/tomcat");
+                if (!t.root.equals(Paths.get("/")) && Files.isRegularFile(etc.resolve("server.xml"))) {
+                    t.conf = etc;
+                }
+            }
         }
         if (!Files.isRegularFile(t.conf.resolve("server.xml"))) {
             throw new IOException("No conf/server.xml found under " + start);
         }
-        t.conf = t.conf.toRealPath();
+        if (t.root.equals(Paths.get("/"))) {
+            t.conf = t.conf.toRealPath();
+        }
 
         if (home != null && base != null) {
             t.home = home.toAbsolutePath().normalize();
+            Matcher hm = DEBIAN_HOME.matcher(t.home.toString().replace('\\', '/'));
+            if (hm.matches() && t.root.equals(Paths.get("/"))) {
+                t.root = root(hm.group(1));
+            }
         } else if (isHome(t.base)) {
             t.home = t.base;
         } else {
@@ -73,7 +105,7 @@ public final class InstallationDetector {
         return t;
     }
 
-    static boolean isHome(Path p) {
+    public static boolean isHome(Path p) {
         return Files.isRegularFile(p.resolve("lib/catalina.jar")) || Files.exists(p.resolve("bin/catalina.sh"))
                 || Files.exists(p.resolve("bin/catalina.bat"));
     }
@@ -82,7 +114,13 @@ public final class InstallationDetector {
         String b = t.base.toString().replace('\\', '/');
         Matcher m = DEBIAN_VARLIB.matcher(b);
         if (m.matches()) {
-            Path p = Paths.get("/usr/share/" + m.group(1));
+            Path p = t.root.resolve("usr/share/" + m.group(2));
+            if (isHome(p)) {
+                return p;
+            }
+        }
+        if (RPM_ANY.matcher(b).matches()) {
+            Path p = t.root.resolve("usr/share/tomcat");
             if (isHome(p)) {
                 return p;
             }
@@ -108,7 +146,7 @@ public final class InstallationDetector {
         Matcher deb = DEBIAN_HOME.matcher(home);
         if (hint != null && !hint.equalsIgnoreCase("auto")) {
             t.layout = TomcatInstallation.Layout.valueOf(hint.toUpperCase(Locale.ROOT));
-        } else if (deb.matches() && Files.isDirectory(Paths.get("/etc/" + deb.group(1)))) {
+        } else if (deb.matches() && Files.isDirectory(t.root.resolve("etc/" + deb.group(2)))) {
             t.layout = TomcatInstallation.Layout.DEBIAN;
         } else if (deb.matches() || t.conf.toString().replace('\\', '/').matches(".*/etc/tomcat\\d+$")) {
             t.layout = TomcatInstallation.Layout.DEBIAN;
@@ -120,8 +158,15 @@ public final class InstallationDetector {
             t.layout = TomcatInstallation.Layout.DOCKER;
         }
         if (t.layout == TomcatInstallation.Layout.DEBIAN) {
-            Matcher m = Pattern.compile("(tomcat\\d+)").matcher(home + " " + t.conf);
-            t.packageName = m.find() ? m.group(1) : null;
+            Matcher e = DEBIAN_ETC.matcher(t.conf.toString().replace('\\', '/'));
+            if (deb.matches()) {
+                t.packageName = deb.group(2);
+            } else if (e.matches()) {
+                t.packageName = e.group(2);
+            } else {
+                Matcher m = Pattern.compile("(tomcat\\d+)").matcher(home + " " + t.conf);
+                t.packageName = m.find() ? m.group(1) : null;
+            }
         } else if (t.layout == TomcatInstallation.Layout.RPM) {
             t.packageName = "tomcat";
         }
@@ -214,16 +259,17 @@ public final class InstallationDetector {
             }
         }
         if (t.layout == TomcatInstallation.Layout.DEBIAN && t.packageName != null) {
-            add(t, Paths.get("/etc/default/" + t.packageName));
-            addUnit(t, Paths.get("/lib/systemd/system/" + t.packageName + ".service"));
-            addUnit(t, Paths.get("/usr/lib/systemd/system/" + t.packageName + ".service"));
-            addUnit(t, Paths.get("/etc/systemd/system/" + t.packageName + ".service"));
-            addUnit(t, Paths.get("/etc/systemd/system/" + t.packageName + ".service.d/override.conf"));
+            add(t, t.root.resolve("etc/default/" + t.packageName));
+            addUnit(t, t.root.resolve("lib/systemd/system/" + t.packageName + ".service"));
+            addUnit(t, t.root.resolve("usr/lib/systemd/system/" + t.packageName + ".service"));
+            addUnit(t, t.root.resolve("etc/systemd/system/" + t.packageName + ".service"));
+            addDropIns(t, t.root.resolve("etc/systemd/system/" + t.packageName + ".service.d"));
         } else if (t.layout == TomcatInstallation.Layout.RPM) {
-            add(t, Paths.get("/etc/tomcat/tomcat.conf"));
-            add(t, Paths.get("/etc/sysconfig/tomcat"));
-            addUnit(t, Paths.get("/usr/lib/systemd/system/tomcat.service"));
-            addUnit(t, Paths.get("/etc/systemd/system/tomcat.service"));
+            add(t, t.root.resolve("etc/tomcat/tomcat.conf"));
+            add(t, t.root.resolve("etc/sysconfig/tomcat"));
+            addUnit(t, t.root.resolve("usr/lib/systemd/system/tomcat.service"));
+            addUnit(t, t.root.resolve("etc/systemd/system/tomcat.service"));
+            addDropIns(t, t.root.resolve("etc/systemd/system/tomcat.service.d"));
         }
     }
 
@@ -236,6 +282,22 @@ public final class InstallationDetector {
     private static void addUnit(TomcatInstallation t, Path p) {
         if (Files.isRegularFile(p)) {
             t.systemdUnits.add(p);
+        }
+    }
+
+    /** Drop-in files (*.conf) of a unit, e.g. override.conf written by "systemctl edit". */
+    private static void addDropIns(TomcatInstallation t, Path dir) {
+        if (!Files.isDirectory(dir)) {
+            return;
+        }
+        try {
+            for (Path p : FileUtil.list(dir)) {
+                if (FileUtil.fileName(p).endsWith(".conf")) {
+                    addUnit(t, p);
+                }
+            }
+        } catch (IOException e) {
+            Log.debug("Cannot list %s: %s", dir, e.getMessage());
         }
     }
 

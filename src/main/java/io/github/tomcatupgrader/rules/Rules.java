@@ -146,6 +146,14 @@ public final class Rules {
     public static final Rule TCNATIVE = new Rule("C146", "Minimum Tomcat Native version raised", Category.CONFIG,
             Since.of("9.0.114", "10.1.51", "11.0.16"), "Tomcat Native 1.3.4+ or 2.0.12+ is required.", MIG9, MIG101,
             MIG11);
+    public static final Rule DBCP1_NAMES = new Rule("C147", "Commons DBCP 1 pool attribute names", Category.CONFIG,
+            Since.always(), "Tomcat's default connection pool is Commons DBCP 2 (since Tomcat 8.0): maxActive, maxWait "
+                    + "and removeAbandoned are ignored, the pool runs with its defaults (8 connections, unlimited "
+                    + "wait). They are renamed to maxTotal, maxWaitMillis and removeAbandonedOnBorrow/OnMaintenance.",
+            "https://tomcat.apache.org/tomcat-11.0-doc/jndi-datasource-examples-howto.html");
+    public static final Rule MAIL_SESSION = new Rule("C148", "Mail sessions use Jakarta Mail", Category.CONFIG,
+            Since.of("10.0.0-M1"), "Tomcat creates jakarta.mail.Session objects; a Jakarta Mail implementation (or a "
+                    + "converted JavaMail jar) must be in lib/.", MIG10);
     public static final Rule MANAGER_PERSIST_NOTES = new Rule("C118", "persistAuthenticationNotes removed",
             Category.CONFIG, Since.of("10.1.0-M1"), "The Manager attribute is not available in 10.1+.", MIG101);
     public static final Rule SYSPROP_ATTRIBUTE = new Rule("C138", "System property replaced by attribute",

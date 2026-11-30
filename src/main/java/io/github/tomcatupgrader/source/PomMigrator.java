@@ -93,9 +93,9 @@ public final class PomMigrator {
             }
             String scope = dep.childText("scope");
             if (m.extra != null) {
-                String xml = "<dependency>\n  <groupId>" + m.extra.newGroup + "</groupId>\n  <artifactId>"
-                        + m.extra.newArtifact + "</artifactId>\n" + (verEl != null ? "  <version>" + version(m.extra)
-                                + "</version>\n" : "") + (scope != null ? "  <scope>" + scope + "</scope>\n" : "")
+                String xml = "<dependency>\n\t<groupId>" + m.extra.newGroup + "</groupId>\n\t<artifactId>"
+                        + m.extra.newArtifact + "</artifactId>\n" + (verEl != null ? "\t<version>" + version(m.extra)
+                                + "</version>\n" : "") + (scope != null ? "\t<scope>" + scope + "</scope>\n" : "")
                         + "</dependency>";
                 d.insertAfter(dep, xml);
             }

@@ -1,0 +1,5 @@
+
+// api-node: allow the app to read its config directory
+grant codeBase "file:${catalina.base}/webapps/modern-api/-" {
+    permission java.io.FilePermission "/srv/api/config/-", "read";
+};

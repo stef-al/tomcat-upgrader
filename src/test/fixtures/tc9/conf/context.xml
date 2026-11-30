@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Site-wide context defaults -->
+<Context>
+
+    <!-- Default set of monitored resources. If one of these changes, the    -->
+    <!-- web application will be reloaded.                                   -->
+    <WatchedResource>WEB-INF/web.xml</WatchedResource>
+    <WatchedResource>WEB-INF/tomcat-web.xml</WatchedResource>
+    <WatchedResource>${catalina.base}/conf/web.xml</WatchedResource>
+
+    <!-- No session persistence across restarts -->
+    <Manager pathname="" />
+
+    <!-- Old cookie parser kept for the mobile app -->
+    <CookieProcessor className="org.apache.tomcat.util.http.LegacyCookieProcessor" />
+
+    <Resource name="jdbc/AppDB" auth="Container" type="javax.sql.DataSource"
+              driverClassName="org.hsqldb.jdbc.JDBCDriver" url="jdbc:hsqldb:mem:appdb"
+              username="SA" password="" maxActive="20" maxIdle="5" maxWait="10000" />
+
+    <Resource name="mail/Session" auth="Container" type="javax.mail.Session"
+              mail.smtp.host="localhost" />
+</Context>

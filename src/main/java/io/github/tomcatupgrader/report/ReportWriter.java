@@ -66,10 +66,11 @@ public final class ReportWriter {
         List<Group> g = new ArrayList<>();
         g.add(new Group("Action required", "Errors that will break start-up or applications. The tool could not fix "
                 + "these automatically.", f -> f.severity() == Finding.Severity.ERROR && !f.fixed()));
-        g.add(new Group("Review", "Behaviour changes and items a person should check.",
-                f -> f.severity() == Finding.Severity.WARNING && !f.fixed()));
+        g.add(new Group("Review", "Behaviour changes and items a person should check. Entries marked "
+                + "\"changed\" were already edited by the tool; check that the result is what you want.",
+                f -> f.severity() == Finding.Severity.WARNING));
         g.add(new Group("Changed automatically", "Edits the tool made. Each one is also marked in the migrated files "
-                + "where comments are possible.", Finding::fixed));
+                + "where comments are possible.", f -> f.fixed() && f.severity() != Finding.Severity.WARNING));
         g.add(new Group("Information", "Context and notes; no action needed.",
                 f -> f.severity() == Finding.Severity.INFO && !f.fixed()));
         return g;
@@ -87,8 +88,8 @@ public final class ReportWriter {
             sb.append("| ").append(e.getKey()).append(" | ").append(md(e.getValue())).append(" |\n");
         }
         sb.append("\n## Summary\n\n");
-        sb.append("| Open errors | Open warnings | Fixed automatically | Info |\n|---:|---:|---:|---:|\n");
-        sb.append("| ").append(r.openErrors()).append(" | ").append(r.openWarnings()).append(" | ")
+        sb.append("| Open errors | To review | Changed automatically | Info |\n|---:|---:|---:|---:|\n");
+        sb.append("| ").append(r.openErrors()).append(" | ").append(r.toReview()).append(" | ")
                 .append(r.countFixed()).append(" | ")
                 .append(r.count(Finding.Severity.INFO, false)).append(" |\n\n");
         if (!r.nextSteps().isEmpty()) {
@@ -134,7 +135,9 @@ public final class ReportWriter {
             for (Map.Entry<String, List<Finding>> c : byCat.entrySet()) {
                 sb.append("### ").append(c.getKey()).append("\n\n");
                 for (Finding f : c.getValue()) {
-                    sb.append("- **").append(f.ruleId()).append("** ").append(md(f.message()));
+                    sb.append("- **").append(f.ruleId()).append("** ")
+                            .append(f.fixed() && f.severity() == Finding.Severity.WARNING ? "*(changed)* " : "")
+                            .append(md(f.message()));
                     if (f.file() != null) {
                         sb.append(" — `").append(f.file()).append(f.line() > 0 ? ":" + f.line() : "").append('`');
                     }
@@ -234,7 +237,7 @@ public final class ReportWriter {
             sb.append(i++ == 0 ? "\n" : ",\n").append("    ").append(q(e.getKey())).append(": ").append(q(e.getValue()));
         }
         sb.append("\n  },\n  \"summary\": {\"openErrors\": ").append(r.openErrors()).append(", \"openWarnings\": ")
-                .append(r.openWarnings()).append(", \"fixed\": ").append(r.countFixed()).append(", \"info\": ")
+                .append(r.openWarnings()).append(", \"toReview\": ").append(r.toReview()).append(", \"fixed\": ").append(r.countFixed()).append(", \"info\": ")
                 .append(r.count(Finding.Severity.INFO, false)).append("},\n");
         sb.append("  \"nextSteps\": [");
         i = 0;
@@ -345,9 +348,9 @@ public final class ReportWriter {
                 .append(" · <code>").append(h(r.command())).append("</code> · ")
                 .append(h(r.started().format(DateTimeFormatter.ISO_OFFSET_DATE_TIME))).append("</div>");
         sb.append("<div class=\"cards\"><div class=\"card err\"><b>").append(r.openErrors())
-                .append("</b>open errors</div><div class=\"card warn\"><b>").append(r.openWarnings())
+                .append("</b>open errors</div><div class=\"card warn\"><b>").append(r.toReview())
                 .append("</b>to review</div><div class=\"card ok\"><b>").append(r.countFixed())
-                .append("</b>fixed automatically</div><div class=\"card inf\"><b>")
+                .append("</b>changed automatically</div><div class=\"card inf\"><b>")
                 .append(r.count(Finding.Severity.INFO, false)).append("</b>info</div></div>");
         sb.append("<table>");
         for (Map.Entry<String, String> e : r.metadata().entrySet()) {
@@ -387,6 +390,7 @@ public final class ReportWriter {
                 for (Finding f : c.getValue()) {
                     sb.append("<div class=\"f ").append(f.severity().name()).append(f.fixed() ? " fixed" : "")
                             .append("\"><span class=\"id\">").append(h(f.ruleId())).append("</span>")
+                            .append(f.fixed() && f.severity() == Finding.Severity.WARNING ? "<em>changed</em> " : "")
                             .append(h(f.message()));
                     if (f.file() != null) {
                         sb.append("<div class=\"loc\">").append(h(f.file())).append(f.line() > 0 ? ":" + f.line() : "")

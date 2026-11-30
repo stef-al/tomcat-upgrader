@@ -37,6 +37,8 @@ public final class Options {
     public String layout = "auto";
     public AppsMode appsMode = AppsMode.CONVERT;
     public String profile = "TOMCAT";
+    /** Whether --profile was given (source projects default to EE otherwise). */
+    public boolean profileSet;
     public boolean preserveBehavior;
     public boolean dryRun;
     public boolean force;
