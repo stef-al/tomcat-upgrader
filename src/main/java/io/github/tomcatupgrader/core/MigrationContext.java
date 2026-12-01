@@ -44,6 +44,8 @@ public final class MigrationContext {
     /** catalina.properties values and -D options, used to resolve ${...} in configuration. */
     public final Map<String, String> properties = new LinkedHashMap<>();
     public final List<PendingAttribute> pendingAttributes = new ArrayList<>();
+    /** OpenText applications and libraries recognized during the migration. */
+    public final List<io.github.tomcatupgrader.vendor.OpenText.Detection> vendorApps = new ArrayList<>();
 
     public MigrationContext(Options options, Report report) {
         this.options = options;

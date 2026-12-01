@@ -25,6 +25,8 @@ public final class Report {
         public int removedApiUses;
         public int internalApiUses;
         public String risk;
+        /** The vendor product, when the application is a recognized OpenText product. */
+        public String product;
     }
 
     private final String command;

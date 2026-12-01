@@ -45,6 +45,7 @@ operating system).
 | Web applications (WARs, directories, external `docBase`) | Converted ahead of time (or deployed through `webapps-javaee`), descriptors migrated, bytecode scanned for APIs removed by the target, bundled container jars and frameworks reported. |
 | Maven/Gradle projects | Dependencies, Java level, `tomcat.version`, Spring Boot version, plugins, `javax` imports, `web.xml` schemas; optionally with OpenRewrite. |
 | Spring Boot executable jars | Embedded Tomcat reported; within its line replaced in the jar (nested jars stay STORED, index files updated). |
+| OpenText applications | OTDS, Content Server web services, Archive Center, Imaging Web Viewer, Brava!, Documentum, Application Security and others are recognized; javax releases are not converted in a major upgrade (OpenText supports its own releases on a Tomcat line), settings and native library paths to carry over are checked. See [docs/OPENTEXT.md](docs/OPENTEXT.md). |
 | Dockerfiles, Kubernetes manifests, Helm values | Official `tomcat` image tags, JVM options in `ENV`/`env`, configuration files copied into images, embedded config maps. |
 | Installation layouts | Apache tarball (with or without a separate `CATALINA_BASE`), Debian/Ubuntu and RHEL packages (also from an extracted image or chroot), Windows service, official Docker image layout. |
 
@@ -230,6 +231,7 @@ Exit codes: `0` done, `2` done with open errors, `1` failure, `64` usage error.
 | `--java-home JDK` | Java the new instance runs on (checks JVM options, used by `--verify`) |
 | `--layout auto\|tarball\|debian\|rpm\|windows\|docker` | override layout detection |
 | `--apps convert\|legacy\|copy\|skip` | how applications are handled (default `convert`) |
+| `--vendor-apps auto\|convert\|legacy\|copy\|skip` | how OpenText applications are handled (default `auto`: only what OpenText supports on the target line is deployed) |
 | `--profile tomcat\|ee\|servlet` | which `javax` packages to convert: Tomcat's specifications, all of Java EE, or only Servlet (`ee` is the default for source projects; `servlet` needs migration tool 1.0.9 or newer; the Maven build bundles 1.0.13) |
 | `--preserve-behavior` | pin old defaults where possible |
 | `--include-stock-apps` | keep bundled webapps the old installation did not have |
@@ -251,14 +253,15 @@ Exit codes: `0` done, `2` done with open errors, `1` failure, `64` usage error.
 - **Unit tests**: run by `mvn package` (or `./build.sh test`), JUnit 5.
 - **End-to-end**: `src/test/e2e/run-e2e.sh WORK_DIR` builds synthetic, heavily customized installations (Tomcat 9
   tarball, Tomcat 10.1 with separate base and systemd unit, Debian package layout, Windows service, Docker and
-  Kubernetes files, Maven/Gradle/Spring Boot projects, a Spring Boot jar) and migrates them, starting the results on
-  official Apache distributions and probing every test application. It needs `TC9_HOME`, `TC101_HOME`, `TC11_HOME`
-  (and `TC9_NEW_HOME`, `TC101_NEW_HOME` for the minor-upgrade scenarios). Without network access the scripts in
-  [tools/dev](tools/dev/README.md) assemble such distributions.
+  Kubernetes files, Maven/Gradle/Spring Boot projects, a Spring Boot jar, OpenText applications) and migrates them,
+  starting the results on official Apache distributions and probing every test application. It needs `TC9_HOME`,
+  `TC101_HOME`, `TC11_HOME` (and `TC9_NEW_HOME`, `TC101_NEW_HOME` for the minor-upgrade scenarios). Without network
+  access the scripts in [tools/dev](tools/dev/README.md) assemble such distributions.
 - **With network access** (`E2E_NETWORK=1`): downloads from the Apache mirrors (newest release, archive, cache,
   offline mode, a corrupted cache entry), real Spring Boot 2.7, 3.3 and 4.0 applications built with Maven whose
-  embedded Tomcat is replaced from Maven Central and which are then run, and the migrated Maven, Gradle and Spring
-  Boot projects built with both engines: a build may only fail where the report asks for manual work.
+  embedded Tomcat is replaced from Maven Central and which are then run, the migrated Maven, Gradle and Spring
+  Boot projects built with both engines (a build may only fail where the report asks for manual work), and OpenText's
+  AppWorks Gateway Tomcat listener from Maven Central running in the migrated Tomcat 11.
 
 ## Limitations
 
@@ -276,6 +279,7 @@ Exit codes: `0` done, `2` done with open errors, `1` failure, `64` usage error.
 
 - [docs/BREAKING-CHANGES.md](docs/BREAKING-CHANGES.md): what changes between the lines and inside them, with sources
 - [docs/RULES.md](docs/RULES.md): every rule with the release that introduced the change
+- [docs/OPENTEXT.md](docs/OPENTEXT.md): OpenText products on Tomcat, what OpenText published per Tomcat line, with sources
 
 ## License
 

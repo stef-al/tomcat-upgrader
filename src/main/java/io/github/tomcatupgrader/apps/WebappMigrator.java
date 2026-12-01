@@ -31,6 +31,7 @@ import io.github.tomcatupgrader.core.Report;
 import io.github.tomcatupgrader.rules.Rules;
 import io.github.tomcatupgrader.util.FileUtil;
 import io.github.tomcatupgrader.util.Log;
+import io.github.tomcatupgrader.vendor.OpenText;
 import io.github.tomcatupgrader.xml.XmlDocument;
 import io.github.tomcatupgrader.xml.XmlElement;
 
@@ -349,6 +350,15 @@ public final class WebappMigrator {
                 : a.host.outAppBase.resolve(FileUtil.fileName(a.src));
         boolean legacy = false;
         Options.AppsMode mode = ctx.options.appsMode;
+        OpenText.Detection vendor = OpenText.detectApp(a.name, a.src, scan);
+        if (vendor != null) {
+            Options.AppsMode vendorMode = vendorApp(a, vendor, convert, label, sum);
+            if (vendorMode == null) {
+                ctx.report.addApp(sum);
+                return false;
+            }
+            mode = vendorMode;
+        }
         if (mode == Options.AppsMode.SKIP) {
             sum.action = "skipped (--apps skip)";
         } else if (a.external && !convert) {
@@ -406,6 +416,68 @@ public final class WebappMigrator {
         }
         ctx.report.addApp(sum);
         return legacy;
+    }
+
+    /**
+     * Applies the vendor policy to a recognized OpenText application: reports what OpenText published for the target
+     * line and, by default, does not deploy javax applications in a jakarta instance (OpenText supports its own
+     * releases, not converted copies).
+     *
+     * @return how to handle the application, or null when it is not deployed
+     */
+    private Options.AppsMode vendorApp(AppEntry a, OpenText.Detection vendor, boolean convert, String label,
+            Report.AppSummary sum) throws IOException {
+        ctx.vendorApps.add(vendor);
+        sum.product = vendor.label();
+        OpenText.Advice advice = OpenText.advise(vendor, convert, ctx.sourceVersion, ctx.targetVersion, ctx.minor());
+        Options.VendorMode vm = ctx.options.vendorApps;
+        if (!advice.deploy && vm != Options.VendorMode.AUTO && vm != Options.VendorMode.SKIP) {
+            ctx.add(Rules.VENDOR_APP.finding(Severity.WARNING).file(label).message(vendor.label() + " is handled with "
+                    + "--vendor-apps " + vm.name().toLowerCase() + ", although OpenText does not support converted "
+                    + "copies of its applications; use the result for tests only and install the OpenText release for "
+                    + "Tomcat " + ctx.targetVersion.line() + " in production").build());
+        } else {
+            ctx.add(Rules.VENDOR_APP.finding(advice.severity).file(label).message(advice.message).build());
+        }
+        if (!vendor.settings.isEmpty()) {
+            StringBuilder sb = new StringBuilder();
+            vendor.settings.forEach((k, v) -> sb.append(sb.length() == 0 ? "" : ", ").append(k).append('=').append(v));
+            ctx.add(Rules.VENDOR_SETTINGS.finding(Severity.INFO).file(label + "/WEB-INF/web.xml").message(vendor.product
+                    .label + " keeps settings in WEB-INF/web.xml, which a newly deployed " + a.name + " application "
+                    + "replaces; re-apply them afterwards: " + sb).build());
+        }
+        if (vm == Options.VendorMode.SKIP || vm == Options.VendorMode.AUTO && !advice.deploy) {
+            sum.action = vm == Options.VendorMode.SKIP ? "skipped (--vendor-apps skip)"
+                    : "not deployed: install the OpenText release for Tomcat " + ctx.targetVersion.line();
+            disableDescriptor(a);
+            return null;
+        }
+        switch (vm) {
+            case CONVERT:
+                return Options.AppsMode.CONVERT;
+            case LEGACY:
+                return Options.AppsMode.LEGACY;
+            case COPY:
+                return Options.AppsMode.COPY;
+            default:
+                return ctx.options.appsMode;
+        }
+    }
+
+    /** Renames the migrated context descriptor of an application that is not deployed, so Tomcat ignores it. */
+    private void disableDescriptor(AppEntry a) throws IOException {
+        if (a.descriptor == null || !a.descriptor.startsWith(srcConf)) {
+            return;
+        }
+        String rel = FileUtil.rel(srcConf, a.descriptor);
+        Path out = outConf.resolve(rel);
+        if (!ctx.options.dryRun && Files.isRegularFile(out)) {
+            Files.move(out, out.resolveSibling(FileUtil.fileName(out) + ".disabled"),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        }
+        ctx.add(Rules.VENDOR_APP.finding(Severity.INFO).file(rel).fixed(!ctx.options.dryRun).message("Context "
+                + "descriptor renamed to " + FileUtil.fileName(out) + ".disabled so that the new Tomcat does not deploy "
+                + "the old application; the OpenText installer writes a new one").build());
     }
 
     private Path externalDir() {

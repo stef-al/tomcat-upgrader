@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -138,6 +139,10 @@ public final class InstallUpgrader {
         Log.step("Migrating web applications");
         new WebappMigrator(ctx, src.base, src.conf, ctx.outBase, outConf).migrateAll(
                 FileUtil.read(src.conf.resolve("server.xml")), stockHome);
+        Path migratedServerXml = outConf.resolve("server.xml");
+        new io.github.tomcatupgrader.vendor.OpenTextChecks(ctx).run(migratedEnv, FileUtil.read(
+                Files.isRegularFile(migratedServerXml) ? migratedServerXml : src.conf.resolve("server.xml")),
+                oldServiceName, newServiceName);
 
         if (!o.dryRun) {
             for (String d : new String[] {"logs", "temp", "work"}) {
@@ -455,6 +460,11 @@ public final class InstallUpgrader {
         }
     }
 
+    /** Migrated scripts, units and service settings, for the OpenText checks. */
+    private final List<io.github.tomcatupgrader.vendor.OpenTextChecks.Text> migratedEnv = new ArrayList<>();
+    private String oldServiceName;
+    private String newServiceName;
+
     private void scripts() throws IOException {
         TomcatInstallation src = ctx.source;
         EnvScriptMigrator env = new EnvScriptMigrator(ctx, pathMap);
@@ -474,6 +484,7 @@ public final class InstallUpgrader {
             String label = f.toString();
             String migrated = name.toLowerCase().endsWith(".bat") ? env.migrateBatch(t.content, label)
                     : env.migrateShell(t.content, label);
+            migratedEnv.add(new io.github.tomcatupgrader.vendor.OpenTextChecks.Text(label, t.content, migrated));
             if (!o.dryRun) {
                 FileUtil.write(dest, t, migrated);
                 if (name.endsWith(".sh")) {
@@ -497,7 +508,9 @@ public final class InstallUpgrader {
                 Log.debug("Skipping vendor unit %s", unit);
                 continue;
             }
-            String migrated = svc.migrateSystemdUnit(FileUtil.read(unit), "/" + relUnit);
+            String unitText = FileUtil.read(unit);
+            String migrated = svc.migrateSystemdUnit(unitText, "/" + relUnit);
+            migratedEnv.add(new io.github.tomcatupgrader.vendor.OpenTextChecks.Text("/" + relUnit, unitText, migrated));
             String rel = relUnit;
             if (newPackage != null && src.packageName != null) {
                 rel = rel.replace(src.packageName, newPackage);
@@ -509,7 +522,10 @@ public final class InstallUpgrader {
             }
         }
         if (o.systemdUnit != null) {
-            String migrated = svc.migrateSystemdUnit(FileUtil.read(o.systemdUnit), o.systemdUnit.toString());
+            String unitText = FileUtil.read(o.systemdUnit);
+            String migrated = svc.migrateSystemdUnit(unitText, o.systemdUnit.toString());
+            migratedEnv.add(new io.github.tomcatupgrader.vendor.OpenTextChecks.Text(o.systemdUnit.toString(), unitText,
+                    migrated));
             if (!o.dryRun) {
                 Path dest = outRoot.resolve("systemd").resolve(FileUtil.fileName(o.systemdUnit));
                 FileUtil.write(dest, migrated);
@@ -538,6 +554,11 @@ public final class InstallUpgrader {
         String newName = o.serviceName != null ? o.serviceName : "Tomcat" + ctx.targetVersion.major();
         String script = svc.windowsInstallScript(old, newName, finalHome.toString(), finalBase.toString(),
                 o.javaHome == null ? null : o.javaHome.toString(), export.toString());
+        // procrun keeps JVM options hex-encoded in registry exports: compare the parsed options
+        migratedEnv.add(new io.github.tomcatupgrader.vendor.OpenTextChecks.Text(export.toString(),
+                String.join("\n", old.options), script));
+        oldServiceName = old.name;
+        newServiceName = newName;
         if (!o.dryRun) {
             Path dest = ctx.outBase.resolve("bin/install-service-" + newName + ".bat");
             FileUtil.write(dest, script);

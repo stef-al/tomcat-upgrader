@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.Set;
 
 import io.github.tomcatupgrader.bytecode.ArchiveScanner;
+import io.github.tomcatupgrader.bytecode.ClassFile;
 import io.github.tomcatupgrader.bytecode.Namespaces;
 import io.github.tomcatupgrader.core.Finding.Severity;
 import io.github.tomcatupgrader.core.MigrationContext;
@@ -17,6 +18,7 @@ import io.github.tomcatupgrader.props.PropertiesFile;
 import io.github.tomcatupgrader.rules.KnowledgeBase;
 import io.github.tomcatupgrader.rules.Rules;
 import io.github.tomcatupgrader.util.FileUtil;
+import io.github.tomcatupgrader.vendor.OpenText;
 import io.github.tomcatupgrader.util.Log;
 
 /** Migrates the server-level libraries a user added to lib/ (JDBC drivers, mail, custom valves and realms...). */
@@ -70,6 +72,15 @@ public final class LibMigrator {
         boolean javax = !r.javaxPackages.isEmpty();
         Libraries.Advice advice = self == null ? null : Libraries.adviceFor(self);
         internalChecks(r, where);
+        OpenText.Detection vendor = OpenText.detectLib(FileUtil.fileName(src), r);
+        if (vendor != null) {
+            ctx.vendorApps.add(vendor);
+            ctx.add(Rules.VENDOR_APP.finding(javax && ctx.toJakarta() ? Severity.WARNING : Severity.INFO).file(where)
+                    .message(vendor.label() + " server library" + (javax && ctx.toJakarta() ? ": converted below, but "
+                            + "OpenText supports only its own releases on Tomcat " + ctx.targetVersion.line()
+                            + "; replace it with the OpenText release for that line" : ", no javax APIs") + ". "
+                            + OpenText.publishedFor(vendor.product, ctx.targetVersion.line()) + ".").build());
+        }
         if (javax && ctx.toJakarta()) {
             if (!ctx.options.dryRun) {
                 converter.convert(real, dest);
@@ -104,10 +115,23 @@ public final class LibMigrator {
                 internal.add(cls.replace('/', '.'));
             }
         }
+        boolean stableOnly = !internal.isEmpty() && internal.stream().allMatch(LibMigrator::isStableApi);
+        for (ClassFile.MemberRef m : r.memberRefs) {
+            if (stableOnly && isStableApi(m.owner.replace('/', '.')) && (m.descriptor.contains("javax/")
+                    || m.descriptor.contains("jakarta/"))) {
+                stableOnly = false;
+            }
+        }
         if (!missing.isEmpty()) {
             ctx.add(Rules.CUSTOM_COMPONENT.finding(Severity.ERROR).file(where).message("Uses Tomcat classes that do not "
                     + "exist in " + ctx.targetVersion.line() + ": " + ArchiveScanner.summarize(missing, 6)
                     + "; rebuild this component against Tomcat " + ctx.targetVersion.line()).build());
+        } else if (stableOnly && !ctx.minor()) {
+            ctx.add(Rules.CUSTOM_COMPONENT.finding(Severity.INFO).file(where).message("Custom Tomcat component that "
+                    + "uses only Tomcat's stable API (" + String.join(", ", ArchiveScanner.summarize(internal, 4))
+                    + "): these "
+                    + "org.apache.catalina interfaces exist in " + ctx.targetVersion.line() + " and the methods it calls "
+                    + "take no javax/jakarta types; keep it and test it").build());
         } else if (!internal.isEmpty() && ctx.minor()) {
             ctx.add(Rules.CUSTOM_COMPONENT.finding(Severity.INFO).file(where).message("Custom Tomcat component "
                     + "(uses " + ArchiveScanner.summarize(internal, 4) + "); internal classes rarely change within "
@@ -118,6 +142,17 @@ public final class LibMigrator {
                     + "between major versions - recompile against Tomcat " + ctx.targetVersion.line()
                     + " and test").build());
         }
+    }
+
+    /**
+     * Whether a class belongs to the API Tomcat keeps stable within a release line: the interfaces directly in
+     * org.apache.catalina (RELEASE-NOTES, "API Stability"), and JULI logging.
+     */
+    static boolean isStableApi(String dotted) {
+        if (dotted.startsWith("org.apache.juli.logging.")) {
+            return true;
+        }
+        return dotted.startsWith("org.apache.catalina.") && dotted.indexOf('.', "org.apache.catalina.".length()) < 0;
     }
 
     /**

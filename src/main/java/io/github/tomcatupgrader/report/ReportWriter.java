@@ -105,6 +105,9 @@ public final class ReportWriter {
                     .append("|---|---|---|---|---|---|---|\n");
             for (Report.AppSummary a : r.apps()) {
                 List<String> notes = new ArrayList<>();
+                if (a.product != null) {
+                    notes.add(a.product);
+                }
                 if (a.springBootVersion != null) {
                     notes.add("Spring Boot " + a.springBootVersion);
                 }
@@ -207,6 +210,8 @@ public final class ReportWriter {
                 return "Server libraries";
             case APPLICATION:
                 return "Applications";
+            case VENDOR:
+                return "Vendor products";
             case SOURCE:
                 return "Source code";
             case SPRING_BOOT:
@@ -254,7 +259,8 @@ public final class ReportWriter {
                     .append(q(a.namespace)).append(", \"risk\": ").append(q(a.risk)).append(", \"action\": ")
                     .append(q(a.action)).append(", \"output\": ").append(q(a.output)).append(", \"springBoot\": ")
                     .append(q(a.springBootVersion)).append(", \"removedApiUses\": ").append(a.removedApiUses)
-                    .append(", \"internalApiUses\": ").append(a.internalApiUses).append(", \"frameworks\": [");
+                    .append(", \"internalApiUses\": ").append(a.internalApiUses).append(", \"product\": ")
+                    .append(q(a.product)).append(", \"frameworks\": [");
             for (int k = 0; k < a.frameworks.size(); k++) {
                 sb.append(k == 0 ? "" : ", ").append(q(a.frameworks.get(k)));
             }
@@ -375,6 +381,9 @@ public final class ReportWriter {
                         .append(h(a.risk == null ? "-" : a.risk)).append("</td><td>").append(h(a.action));
                 if (a.springBootVersion != null) {
                     sb.append("<br><span class=\"muted\">Spring Boot ").append(h(a.springBootVersion)).append("</span>");
+                }
+                if (a.product != null) {
+                    sb.append("<br><span class=\"muted\">").append(h(a.product)).append("</span>");
                 }
                 sb.append("</td></tr>");
             }

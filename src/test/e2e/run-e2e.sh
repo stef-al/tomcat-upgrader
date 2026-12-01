@@ -16,7 +16,8 @@
 #                                      its environment (default: TCU)
 #   MVN                                Maven command for building the Spring Boot applications (default: mvn)
 #
-# Scenarios: tarball101 tarball11 split11 debian windows container source springboot minor9 minor101 (default: all)
+# Scenarios: tarball101 tarball11 split11 debian windows container source springboot minor9 minor101 opentext
+#            (default: all)
 # Network scenarios: download springboot-real source-build (default with E2E_NETWORK=1)
 set -uo pipefail
 
@@ -35,7 +36,7 @@ if [ -z "${TCU:-}" ]; then
     [ -n "$JAR" ] || { echo "build the jar first (./build.sh)" >&2; exit 1; }
     TCU="java -jar $JAR"
 fi
-SCENARIOS=${*:-tarball101 tarball11 split11 debian windows container source springboot minor9 minor101 \
+SCENARIOS=${*:-tarball101 tarball11 split11 debian windows container source springboot minor9 minor101 opentext \
 ${E2E_NETWORK:+download springboot-real source-build}}
 TCU_NET=${TCU_NET:-$TCU}
 MVN=${MVN:-mvn}
@@ -311,6 +312,68 @@ if want minor101 && [ -n "${TC101_NEW_HOME:-}" ]; then
     check "security fixes listed" has "$R" "X801"
     tcu analyze --source "$FX/tc101-home" --source-base "$FX/tc101-base" --target patch --report-dir "$O-analyze"
     check "analyze --target patch picks the newest 10.1" has "$O-analyze/migration-report.md" "Upgrade type | minor"
+fi
+
+if want opentext; then
+    CURRENT=opentext
+    echo "== $CURRENT: OpenText applications on Tomcat 9 -> 11, --vendor-apps convert, patch upgrade"
+    OTAG=""
+    if [ -n "${E2E_NETWORK:-}" ]; then
+        # the real AppWorks Gateway Tomcat listener, published by OpenText on Maven Central
+        G="$WORK/otag"
+        rm -rf "$G"
+        mkdir -p "$G"
+        U=https://repo.maven.apache.org/maven2/com/opentext/otag/tomcat/otag-tomcat-listener/16.3.0
+        if curl -fsS -o "$G/otag-tomcat-listener-16.3.0.jar" "$U/otag-tomcat-listener-16.3.0.jar" \
+            && [ "$(sha1sum "$G/otag-tomcat-listener-16.3.0.jar" | cut -d' ' -f1)" = "$(curl -fsS \
+                "$U/otag-tomcat-listener-16.3.0.jar.sha1" | cut -c1-40)" ]; then
+            OTAG="$G/otag-tomcat-listener-16.3.0.jar"
+        fi
+    fi
+    "$HERE/make-opentext-fixtures.sh" "$FX/opentext" "$TC9_HOME" "$OTAG" >> "$WORK/fixtures.log" 2>&1 \
+        || { echo "OpenText fixture build failed, see $WORK/fixtures.log" >&2; exit 1; }
+    S="$FX/opentext/ot-tc9"
+    O="$OUT/$CURRENT-11"
+    tcu migrate --source "$S" --output "$O" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" --verify \
+        --probe /portal/home
+    R="$O/upgrade-report/migration-report.md"
+    check "exit code 2 (OpenText releases for Tomcat 11 needed)" rc_is 2
+    check "OTDS recognized with its version" has "$R" "OpenText Directory Services (OTDS) 21.2.0"
+    check "OTDS: what OpenText published for Tomcat 10.1" has "$R" "Tomcat 10.1 needs OTDS 23.1 or later"
+    check "OTDS descriptor disabled" exists "$O/conf/Catalina/localhost/otdsws.xml.disabled"
+    check "OTDS descriptor not active" absent "$O/conf/Catalina/localhost/otdsws.xml"
+    check "Content Web Services not deployed" absent "$O/webapps/cws"
+    check "Content Web Services settings to re-apply" has "$R" "LivelinkServer=cs.example.com, LivelinkServerPort=2099"
+    check "Archive Center: keep its Tomcat on 9.0" has "$R" "Keep the Tomcat that hosts Archive Center on 9.0"
+    check "Archive Center native library path kept" has "$R" "/opt/opentext/otac/software/lib kept"
+    check "Brava! license library path kept" has "$R" "/opt/opentext/brava/license kept"
+    check "Imaging Web Viewer HTTP/2 note" has "$R" "unresponsive in Firefox"
+    check "own application with OTDS client classes converted" exists "$O/webapps/portal"
+    check "migrated instance started" has "$R" "Migrated instance started"
+    check "GET /portal/home -> 200" has "$R" "GET /portal/home -> HTTP 200"
+    if [ -n "$OTAG" ]; then
+        check "OpenText listener kept in lib/" exists "$O/lib/otag-tomcat-listener-16.3.0.jar"
+        check "OpenText listener uses only stable Tomcat API" has "$R" "uses only Tomcat's stable API"
+        V=$(report_value "$R" "Verification directory")
+        check "OpenText listener ran on Tomcat 11 (after_start event)" grep -q 'after_start' "$V/logs/console.log"
+    fi
+    tcu migrate --source "$S" --output "$O-convert" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" \
+        --vendor-apps convert --verify --probe /cws/ping --probe /otdsws/health
+    R="$O-convert/upgrade-report/migration-report.md"
+    check "--vendor-apps convert: marked as test only" has "$R" "use the result for tests only"
+    check "--vendor-apps convert: converted CWS answers" has "$R" "GET /cws/ping -> HTTP 200"
+    check "--vendor-apps convert: OTDS copy answers" has "$R" "GET /otdsws/health -> HTTP 200"
+    if [ -n "${TC9_NEW_HOME:-}" ]; then
+        O="$OUT/$CURRENT-patch"
+        tcu migrate --source "$S" --output "$O" --target-home "$TC9_NEW_HOME" --java-home "$TARGET_JAVA" --verify \
+            --probe /cws/ping --probe /otdsws/health --probe /archive/status
+        R="$O/upgrade-report/migration-report.md"
+        check "patch upgrade: exit code 0" rc_is 0
+        check "patch upgrade: OpenText applications kept" exists "$O/webapps/cws"
+        check "patch upgrade: OTDS descriptor still active" exists "$O/conf/Catalina/localhost/otdsws.xml"
+        check "patch upgrade: GET /otdsws/health -> 200" has "$R" "GET /otdsws/health -> HTTP 200"
+        check "patch upgrade: GET /archive/status -> 200" has "$R" "GET /archive/status -> HTTP 200"
+    fi
 fi
 
 if want download; then

@@ -7,6 +7,13 @@ import java.util.List;
 /** All command line options. Plain fields keep the CLI parser and the tests simple. */
 public final class Options {
 
+    /** How OpenText (vendor) applications are handled: AUTO deploys only what OpenText supports on the target. */
+    public enum VendorMode {
+        AUTO, CONVERT, LEGACY, COPY, SKIP
+    }
+
+    public VendorMode vendorApps = VendorMode.AUTO;
+
     public enum AppsMode {
         /** Convert javax applications to jakarta ahead of time (default). */
         CONVERT,

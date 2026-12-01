@@ -306,6 +306,30 @@ public final class Rules {
     public static final Rule VERIFY = new Rule("V701", "Verification", Category.VERIFY, null,
             "Result of starting the migrated instance.");
 
+    // OpenText products (sources: docs/OPENTEXT.md)
+    public static final String OT_CWS_TOMCAT = "https://mimage.opentext.com/ot/2/devx/documentation/cws/kc/"
+            + "setup_Tomcat.html";
+    public static final String OT_AC_TOMCAT9 = "https://userapps.support.sap.com/sap/support/knowledge/en/3324222";
+    public static final String OT_AC_NATIVE = "https://userapps.support.sap.com/sap/support/knowledge/en/3331486";
+    public static final String OT_OTDS_UPGRADE = "https://forums.opentext.com/forums/developer/discussion/313044/"
+            + "unable-to-upgrade-otds-from-21-2-to-24-3";
+    public static final String OT_FORTIFY_SR = "https://www.microfocus.com/documentation/fortify-core-documents/2540/"
+            + "appsec-sr-25.4.0.pdf";
+    public static final Rule VENDOR_APP = new Rule("O901", "OpenText application", Category.VENDOR, null,
+            "Recognized OpenText products and the Tomcat lines OpenText published for them. OpenText supports its "
+                    + "own releases on a Tomcat line, not converted copies.",
+            io.github.tomcatupgrader.vendor.OpenText.COMPATIBILITY_KB);
+    public static final Rule VENDOR_SETTINGS = new Rule("O902", "OpenText settings inside an application",
+            Category.VENDOR, null, "Settings kept inside an OpenText application (for example the Content Server "
+                    + "address of Content Web Services) that a reinstall overwrites.", OT_CWS_TOMCAT);
+    public static final Rule VENDOR_ENVIRONMENT = new Rule("O903", "OpenText native libraries",
+            Category.VENDOR, null, "Archive Center and Brava! load native libraries through LD_LIBRARY_PATH, PATH "
+                    + "or -Djava.library.path; the new Tomcat must get the same settings.", OT_AC_NATIVE);
+    public static final Rule VENDOR_TOMCAT = new Rule("O904", "Tomcat settings for OpenText products",
+            Category.VENDOR, null, "Tomcat settings that OpenText documents for its products (HTTP/2 with Imaging "
+                    + "Web Viewer, multipart limits for Application Security, the Windows service OTDS refers to).",
+            OT_FORTIFY_SR, OT_OTDS_UPGRADE);
+
     /** All rules declared in this class, for documentation and the {@code rules} command. */
     public static List<Rule> all() {
         List<Rule> out = new ArrayList<>();
