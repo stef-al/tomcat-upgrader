@@ -273,8 +273,9 @@ public final class Rules {
     public static final Rule APP_MIXED = new Rule("A417", "Mixed javax/jakarta application", Category.APPLICATION,
             null, "The application references both namespaces.");
     public static final Rule APP_DESTINATION = new Rule("A418", "Applications share a destination",
-            Category.APPLICATION, null, "Two applications of the old installation would be written to the same "
-                    + "place; only the first one is migrated.");
+            Category.APPLICATION, null, "Two applications of the old installation would deploy as one in the new "
+                    + "installation (the same place, or shop.war next to shop/); only the first one is migrated, and "
+                    + "the context descriptor of the other is renamed to *.xml.disabled.");
     public static final Rule APP_SUMMARY = new Rule("A400", "Application analysis", Category.APPLICATION, null,
             "Inventory of deployed web applications.");
 

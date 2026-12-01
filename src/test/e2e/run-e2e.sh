@@ -472,7 +472,7 @@ fi
 
 if want opentext; then
     CURRENT=opentext
-    echo "== $CURRENT: OpenText applications on Tomcat 9 -> 11, --vendor-apps convert, patch upgrade"
+    echo "== $CURRENT: OpenText applications on Tomcat 9 -> 11 (also skipped, unchecked, via 10.1), patch upgrade"
     OTAG=""
     if [ -n "${E2E_NETWORK:-}" ]; then
         # the real AppWorks Gateway Tomcat listener, published by OpenText on Maven Central
@@ -498,15 +498,17 @@ if want opentext; then
     O="$OUT/$CURRENT-11"
     plan "$O" --source "$S" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA"
     tcu migrate --source "$S" --output "$O" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" --verify \
-        --probe /portal/home
+        --probe /portal/home --probe /cws/ping --probe /otdsws/health
     R="$O/upgrade-report/migration-report.md"
     check "dry run planned exactly what the migration did" same_plan "$O"
-    check "exit code 2 (OpenText releases for Tomcat 11 needed)" rc_is 2
+    check "exit code 0 (OpenText applications migrated with warnings)" rc_is 0
     check "OTDS recognized with its version" has "$R" "OpenText Directory Services (OTDS) 21.2.0"
     check "OTDS: what OpenText published for Tomcat 10.1" has "$R" "Tomcat 10.1 needs OTDS 23.1 or later"
-    check "OTDS descriptor disabled" exists "$O/conf/Catalina/localhost/otdsws.xml.disabled"
-    check "OTDS descriptor not active" absent "$O/conf/Catalina/localhost/otdsws.xml"
-    check "Content Web Services not deployed" absent "$O/webapps/cws"
+    check "converted OpenText applications marked as test only" has "$R" "use the result for tests only"
+    check "OTDS converted outside its installation" exists "$O/external-apps/otdsws"
+    check "OTDS descriptor points to the converted copy" has "$O/conf/Catalina/localhost/otdsws.xml" \
+        "$O/external-apps/otdsws"
+    check "Content Web Services converted" exists "$O/webapps/cws"
     check "Content Web Services settings to re-apply" has "$R" "LivelinkServer=cs.example.com, LivelinkServerPort=2099"
     check "Archive Center: keep its Tomcat on 9.0" has "$R" "Keep the Tomcat that hosts Archive Center on 9.0"
     check "Archive Center native library path kept" has "$R" "/opt/opentext/otac/software/lib kept"
@@ -515,20 +517,48 @@ if want opentext; then
     check "own application with OTDS client classes converted" exists "$O/webapps/portal"
     check "migrated instance started" has "$R" "Migrated instance started"
     check "GET /portal/home -> 200" has "$R" "GET /portal/home -> HTTP 200"
+    check "converted CWS answers" has "$R" "GET /cws/ping -> HTTP 200"
+    check "converted OTDS answers" has "$R" "GET /otdsws/health -> HTTP 200"
     if [ -n "$OTAG" ]; then
         check "OpenText listener kept in lib/" exists "$O/lib/otag-tomcat-listener-16.3.0.jar"
         check "OpenText listener uses only stable Tomcat API" has "$R" "uses only Tomcat's stable API"
         V=$(report_value "$R" "Verification directory")
         check "OpenText listener ran on Tomcat 11 (after_start event)" grep -q 'after_start' "$V/logs/console.log"
     fi
-    plan "$O-convert" --source "$S" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" --vendor-apps convert
-    tcu migrate --source "$S" --output "$O-convert" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" \
-        --vendor-apps convert --verify --probe /cws/ping --probe /otdsws/health
-    R="$O-convert/upgrade-report/migration-report.md"
-    check "--vendor-apps convert: dry run planned exactly what the migration did" same_plan "$O-convert"
+    plan "$O-skip" --source "$S" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" --vendor-apps skip
+    tcu migrate --source "$S" --output "$O-skip" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" \
+        --vendor-apps skip
+    R="$O-skip/upgrade-report/migration-report.md"
+    check "--vendor-apps skip: dry run planned exactly what the migration did" same_plan "$O-skip"
+    check "--vendor-apps skip: what to install instead" has "$R" "is left out (--vendor-apps skip): install the"
+    check "--vendor-apps skip: OTDS descriptor disabled" exists "$O-skip/conf/Catalina/localhost/otdsws.xml.disabled"
+    check "--vendor-apps skip: OTDS descriptor not active" absent "$O-skip/conf/Catalina/localhost/otdsws.xml"
+    check "--vendor-apps skip: Content Web Services left out" absent "$O-skip/webapps/cws"
+    check "--vendor-apps skip: own application still converted" exists "$O-skip/webapps/portal"
+    plan "$O-nochecks" --source "$S" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" --no-vendor-checks
+    tcu migrate --source "$S" --output "$O-nochecks" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" \
+        --no-vendor-checks
+    R="$O-nochecks/upgrade-report/migration-report.md"
+    check "--no-vendor-checks: dry run planned exactly what the migration did" same_plan "$O-nochecks"
+    check "--no-vendor-checks: no OpenText findings" lacks "$R" "O90[0-9]"
+    check "--no-vendor-checks: applications converted like any other" exists "$O-nochecks/webapps/cws"
+    # OpenText applications staged in webapps-javaee of a Tomcat 10.1, converted ahead of time on the way to 11
+    plan "$OUT/$CURRENT-101" --source "$S" --target-home "$TC101_HOME" --java-home "$TARGET_JAVA" \
+        --vendor-apps legacy
+    tcu migrate --source "$S" --output "$OUT/$CURRENT-101" --target-home "$TC101_HOME" --java-home "$TARGET_JAVA" \
+        --vendor-apps legacy
+    check "--vendor-apps legacy: CWS staged in webapps-javaee" exists "$OUT/$CURRENT-101/webapps-javaee/cws"
+    O="$OUT/$CURRENT-101-11"
+    plan "$O" --source "$OUT/$CURRENT-101" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" --vendor-apps convert
+    tcu migrate --source "$OUT/$CURRENT-101" --output "$O" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" \
+        --vendor-apps convert --verify --probe /cws/ping
+    R="$O/upgrade-report/migration-report.md"
+    check "--vendor-apps convert: dry run planned exactly what the migration did" same_plan "$O"
+    check "--vendor-apps convert: staged CWS converted ahead of time" exists "$O/webapps/cws"
+    check "--vendor-apps convert: nothing left for conversion at deployment" absent "$O/webapps-javaee/cws"
+    check "--vendor-apps convert: no javax classes in CWS" sh -c "! grep -rlq 'javax/servlet' '$O/webapps/cws'"
     check "--vendor-apps convert: marked as test only" has "$R" "use the result for tests only"
     check "--vendor-apps convert: converted CWS answers" has "$R" "GET /cws/ping -> HTTP 200"
-    check "--vendor-apps convert: OTDS copy answers" has "$R" "GET /otdsws/health -> HTTP 200"
     if [ -n "${TC9_NEW_HOME:-}" ]; then
         O="$OUT/$CURRENT-patch"
         plan "$O" --source "$S" --target-home "$TC9_NEW_HOME" --java-home "$TARGET_JAVA"

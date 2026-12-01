@@ -149,9 +149,11 @@ public final class InstallUpgrader {
         new WebappMigrator(ctx, src.base, src.conf, ctx.outBase, outConf).migrateAll(
                 FileUtil.read(src.conf.resolve("server.xml")), stockHome);
         Path migratedServerXml = outConf.resolve("server.xml");
-        new io.github.tomcatupgrader.vendor.OpenTextChecks(ctx).run(migratedEnv, FileUtil.read(
-                !o.dryRun && Files.isRegularFile(migratedServerXml) ? migratedServerXml : src.conf.resolve("server.xml")),
-                oldServiceName, newServiceName);
+        if (o.vendorChecks) {
+            new io.github.tomcatupgrader.vendor.OpenTextChecks(ctx).run(migratedEnv, FileUtil.read(!o.dryRun
+                    && Files.isRegularFile(migratedServerXml) ? migratedServerXml : src.conf.resolve("server.xml")),
+                    oldServiceName, newServiceName);
+        }
 
         if (!o.dryRun) {
             for (String d : new String[] {"logs", "temp", "work"}) {

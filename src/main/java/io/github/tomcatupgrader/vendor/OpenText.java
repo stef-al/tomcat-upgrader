@@ -72,13 +72,13 @@ public final class OpenText {
     public static final class Advice {
         public final Severity severity;
         public final String message;
-        /** False when the application should not be deployed in the migrated instance. */
-        public final boolean deploy;
+        /** False when OpenText does not support the result: a converted copy of its application. */
+        public final boolean supported;
 
-        Advice(Severity severity, String message, boolean deploy) {
+        Advice(Severity severity, String message, boolean supported) {
             this.severity = severity;
             this.message = message;
-            this.deploy = deploy;
+            this.supported = supported;
         }
     }
 
@@ -327,12 +327,12 @@ public final class OpenText {
             String alternative = d.product == Product.ARCHIVE_CENTER ? " Keep the Tomcat that hosts Archive Center on "
                     + "9.0 (--target patch) until your Archive Center release supports Tomcat " + line + "." : "";
             String first = firstReleaseFor(d.product, line);
-            return new Advice(Severity.ERROR, d.label() + " (" + d.evidence + ") is built for javax (Tomcat "
-                    + source.line() + "). OpenText does not support converting its applications: install the "
-                    + d.product.label.replace("OpenText ", "") + " release for Tomcat " + line
-                    + (first != null ? " (" + first + " or later)" : "") + " and re-apply its configuration. "
-                    + published(d.product, line) + "." + alternative + " Not deployed in the new instance (use "
-                    + "--vendor-apps convert only to try a converted copy).", false);
+            return new Advice(Severity.WARNING, d.label() + " (" + d.evidence + ") is built for javax (Tomcat "
+                    + source.line() + "). OpenText does not support converted copies of its applications: use the "
+                    + "result for tests only, and for production install the " + d.product.label.replace("OpenText ", "")
+                    + " release for Tomcat " + line + (first != null ? " (" + first + " or later)" : "")
+                    + " and re-apply its configuration. " + published(d.product, line) + "." + alternative
+                    + " --vendor-apps skip leaves it out.", false);
         }
         String first = firstReleaseFor(d.product, line);
         if (first != null && d.version != null && compare(d.version, first) < 0) {
@@ -345,6 +345,16 @@ public final class OpenText {
         }
         return new Advice(Severity.INFO, d.label() + " (" + d.evidence + "): supported on Tomcat " + line
                 + " from release " + first + " (" + published(d.product, line) + ").", true);
+    }
+
+    /** What to do about an OpenText application that --vendor-apps skip leaves out of the new instance. */
+    public static String leftOut(Detection d, TomcatVersion target) {
+        String line = target.line();
+        String first = firstReleaseFor(d.product, line);
+        return d.label() + " (" + d.evidence + ") is left out (--vendor-apps skip): install the "
+                + d.product.label.replace("OpenText ", "") + " release for Tomcat " + line
+                + (first != null ? " (" + first + " or later)" : "") + " and re-apply its configuration. "
+                + published(d.product, line) + ".";
     }
 
     /** Compares dotted numeric versions ("16.6.3" &lt; "23.1"); non-numeric parts compare as 0. */

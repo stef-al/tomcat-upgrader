@@ -433,10 +433,15 @@ public final class Main {
                 case "--apps":
                     o.appsMode = Options.AppsMode.valueOf(choice(a, v != null ? v : args[++i], "convert", "legacy",
                             "copy", "skip").toUpperCase(Locale.ROOT));
+                    o.appsModeSet = true;
                     break;
                 case "--vendor-apps":
                     o.vendorApps = Options.VendorMode.valueOf(choice(a, v != null ? v : args[++i], "auto", "convert",
                             "legacy", "copy", "skip").toUpperCase(Locale.ROOT));
+                    o.vendorAppsSet = true;
+                    break;
+                case "--no-vendor-checks":
+                    o.vendorChecks = false;
                     break;
                 case "--profile":
                     // the profiles of the bundled Apache Tomcat migration tool for Jakarta EE
@@ -562,6 +567,10 @@ public final class Main {
                     throw new IllegalArgumentException("Unknown option " + a);
             }
         }
+        if (o.vendorAppsSet && !o.vendorChecks) {
+            throw new IllegalArgumentException("--vendor-apps needs the OpenText checks that --no-vendor-checks turns "
+                    + "off; give one of them");
+        }
         return o;
     }
 
@@ -582,8 +591,8 @@ public final class Main {
                 "  migrate  --source DIR --output DIR [--target 11.0.29] [--java-home JDK] [--verify]",
                 "           [--target-home DIR | --target-dist FILE] [--source-base DIR] [--layout auto|tarball|",
                 "           debian|rpm|windows|docker] [--apps convert|legacy|copy|skip] [--profile tomcat|ee|servlet]",
-                "           [--vendor-apps auto|convert|legacy|copy|skip]   OpenText applications (auto: deploy only",
-                "           what OpenText supports on the target line)",
+                "           [--vendor-apps auto|convert|legacy|copy|skip]   OpenText applications (auto: like the",
+                "           others, with a warning where OpenText does not support the result) [--no-vendor-checks]",
                 "           [--preserve-behavior] [--windows-service-export FILE.reg] [--systemd-unit FILE]",
                 "  verify   --home CATALINA_HOME [--base CATALINA_BASE] [--java-home JDK] [--probe /path]",
                 "",

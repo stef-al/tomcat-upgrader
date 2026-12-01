@@ -45,7 +45,7 @@ operating system).
 | Web applications (WARs, directories, external `docBase`) | Converted ahead of time (or deployed through `webapps-javaee`), descriptors migrated, bytecode scanned for APIs removed by the target, bundled container jars and frameworks reported. |
 | Maven/Gradle projects | Dependencies, Java level, `tomcat.version`, Spring Boot version, plugins, `javax` imports, `web.xml` schemas; optionally with OpenRewrite. |
 | Spring Boot executable jars | Embedded Tomcat reported; within its line replaced in the jar (nested jars stay STORED, index files updated). |
-| OpenText applications | OTDS, Content Server web services, Archive Center, Imaging Web Viewer, Brava!, Documentum, Application Security and others are recognized; javax releases are not converted in a major upgrade (OpenText supports its own releases on a Tomcat line), settings and native library paths to carry over are checked. See [docs/OPENTEXT.md](docs/OPENTEXT.md). |
+| OpenText applications | OTDS, Content Server web services, Archive Center, Imaging Web Viewer, Brava!, Documentum, Application Security and others are recognized; javax releases are migrated like other applications with a warning in a major upgrade (OpenText supports its own releases on a Tomcat line, not converted copies; `--vendor-apps skip` leaves them out, `--no-vendor-checks` turns the recognition off), settings and native library paths to carry over are checked. See [docs/OPENTEXT.md](docs/OPENTEXT.md). |
 | Dockerfiles, Kubernetes manifests, Helm values | Official `tomcat` image tags, JVM options in `ENV`/`env`, configuration files copied into images, embedded config maps. |
 | Installation layouts | Apache tarball (with or without a separate `CATALINA_BASE`), Debian/Ubuntu and RHEL packages (also from an extracted image or chroot), Windows service, official Docker image layout. |
 
@@ -133,14 +133,21 @@ those are given.
 Applications are converted ahead of time by default; `--apps legacy` deploys them through `webapps-javaee` instead,
 `--apps copy` copies them unchanged, `--apps skip` leaves them out. In `webapps-javaee` Tomcat converts only the
 namespace, so the tool still migrates the descriptors inside the applications, and adds the Apache migration tool to
-`lib/` when the target lacks it. Applications that a Tomcat 10 or 11 installation already deploys from its legacy app
-base are carried over to the new one the same way.
+`lib/` when the target lacks it. Applications that a Tomcat 10 or 11 installation deploys from its legacy app base stay
+there, carried over the same way, unless `--apps` is given: `--apps convert` converts them ahead of time into the app
+base, `--apps skip` leaves them out. As Tomcat does, an original in the legacy app base is used when it is newer than
+the application of the same name in the app base (Tomcat's conversion of it, which is then not migrated); an older one
+is not migrated, because Tomcat deploys the newer application.
 
 An `appBase` or `legacyAppBase` outside CATALINA_BASE (absolute, or reaching out with `..`) is not written to: the
-applications go to `appbase-<engine>-<host>` or `webapps-javaee-<engine>-<host>` in the new CATALINA_BASE, and the Host
-points there. Hosts that would share the default `webapps-javaee` get one each, so that no Host deploys the
-applications of another. Two applications that would still land in the same place are an error, and only the first one
-is migrated.
+applications go to `appbase-<engine>-<host>` or `webapps-javaee-<engine>-<host>` in the new CATALINA_BASE (with a number
+added when two Hosts would get the same name, as `public`/`eu-shop.example.com` and `public-eu`/`shop.example.com`
+would), and the Host points there. Hosts that would share the default `webapps-javaee` get one each, so that no Host
+deploys the applications of another; next to a Host that configured that directory itself, the others get theirs even
+when they have nothing to put there. Copies of external applications go to `external-apps/`, below a directory of their
+Host when another one has the same name. Two applications that would still deploy as one (`shop.war` and `shop/` in the
+same directory; `shop##2` is a version of its own) are an error: only the first one is migrated, and the context
+descriptor of the other is renamed to `*.xml.disabled`.
 
 A target CATALINA_HOME that serves a separate CATALINA_BASE (`--target-home` with `--source-base`), and a packaged one,
 is never written to: what would go there (jars and `setenv` scripts of the old CATALINA_HOME, the migration tool) goes
@@ -256,7 +263,8 @@ Exit codes: `0` done, `2` done with open errors, `1` failure, `64` usage error.
 | `--java-home JDK` | Java the new instance runs on (checks JVM options, used by `--verify`) |
 | `--layout auto\|tarball\|debian\|rpm\|windows\|docker` | override layout detection |
 | `--apps convert\|legacy\|copy\|skip` | how applications are handled (default `convert`) |
-| `--vendor-apps auto\|convert\|legacy\|copy\|skip` | how OpenText applications are handled (default `auto`: only what OpenText supports on the target line is deployed) |
+| `--vendor-apps auto\|convert\|legacy\|copy\|skip` | how OpenText applications are handled (default `auto`: like the others, with a warning where OpenText does not support the result; `skip` leaves them out) |
+| `--no-vendor-checks` | do not recognize OpenText applications and libraries, nor run the OpenText checks |
 | `--profile tomcat\|ee\|servlet` | which `javax` packages to convert: Tomcat's specifications, all of Java EE, or only Servlet (`ee` is the default for source projects; `servlet` needs migration tool 1.0.9 or newer; the Maven build bundles 1.0.13) |
 | `--preserve-behavior` | pin old defaults where possible |
 | `--include-stock-apps` | keep bundled webapps the old installation did not have |

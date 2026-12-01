@@ -72,7 +72,7 @@ public final class LibMigrator {
         boolean javax = !r.javaxPackages.isEmpty();
         Libraries.Advice advice = self == null ? null : Libraries.adviceFor(self);
         internalChecks(r, where);
-        OpenText.Detection vendor = OpenText.detectLib(FileUtil.fileName(src), r);
+        OpenText.Detection vendor = ctx.options.vendorChecks ? OpenText.detectLib(FileUtil.fileName(src), r) : null;
         if (vendor != null) {
             ctx.vendorApps.add(vendor);
             ctx.add(Rules.VENDOR_APP.finding(javax && ctx.toJakarta() ? Severity.WARNING : Severity.INFO).file(where)

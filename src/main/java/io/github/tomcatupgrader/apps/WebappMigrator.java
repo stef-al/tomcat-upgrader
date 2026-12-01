@@ -58,6 +58,8 @@ public final class WebappMigrator {
         boolean defaultLegacyAppBase;
         /** The new Host gets legacyAppBase set once an application is placed there. */
         boolean setLegacyAppBase;
+        /** The legacy app base this Host would share with another Host, when it gets one of its own. */
+        String sharedLegacyAppBase;
     }
 
     /** A deployable application. */
@@ -106,44 +108,86 @@ public final class WebappMigrator {
                 hi.appBase = ctx.resolve(h.attr("appBase", "webapps"));
                 Path ab = Paths.get(hi.appBase);
                 hi.srcAppBase = ab.isAbsolute() ? ab : srcBase.resolve(hi.appBase).normalize();
-                hi.outAppBase = outBase.resolve(hi.appBase).normalize();
+                hi.outAppBase = outside(ab) ? null : outBase.resolve(hi.appBase).normalize();
                 String xmlBase = h.attr("xmlBase");
                 hi.srcXmlBase = xmlBase != null ? srcBase.resolve(ctx.resolve(xmlBase))
                         : srcConf.resolve(hi.engine).resolve(hi.name);
-                String id = dirName(hi.engine) + "-" + dirName(hi.name);
-                hi.id = id;
-                if (outside(ab)) {
-                    hi.outAppBase = outBase.resolve("appbase-" + id);
-                    relocate(hi, "appBase", hi.appBase, "appbase-" + id, hi.outAppBase, "migrated applications");
-                }
                 // Tomcat 10 and later deploy javax applications from here, converting them first
                 hi.defaultLegacyAppBase = h.attr("legacyAppBase") == null;
-                String legacy = ctx.resolve(h.attr("legacyAppBase", "webapps-javaee"));
-                Path lb = Paths.get(legacy);
-                hi.srcLegacyAppBase = lb.isAbsolute() ? lb : srcBase.resolve(legacy).normalize();
-                hi.legacyAppBase = outside(lb) ? "webapps-javaee-" + id : legacy;
-                hi.outLegacyAppBase = outBase.resolve(hi.legacyAppBase).normalize();
-                if (outside(lb)) {
-                    relocate(hi, "legacyAppBase", legacy, hi.legacyAppBase, hi.outLegacyAppBase,
-                            "applications for conversion at deployment");
-                }
+                hi.legacyAppBase = ctx.resolve(h.attr("legacyAppBase", "webapps-javaee"));
+                Path lb = Paths.get(hi.legacyAppBase);
+                hi.srcLegacyAppBase = lb.isAbsolute() ? lb : srcBase.resolve(hi.legacyAppBase).normalize();
+                hi.outLegacyAppBase = outside(lb) ? null : outBase.resolve(hi.legacyAppBase).normalize();
                 out.add(hi);
             }
         }
-        // Hosts that share the default legacy app base would each deploy the applications placed there for the
-        // others: each gets its own.
-        Map<Path, Integer> sharing = new java.util.HashMap<>();
+        // Directory names for hosts: host names are unique within an engine only, and pairs such as
+        // public/eu-shop.example.com and public-eu/shop.example.com join alike: a number tells them apart
+        Set<String> ids = new java.util.HashSet<>();
         for (HostInfo hi : out) {
-            sharing.merge(hi.outLegacyAppBase, 1, Integer::sum);
+            String id = dirName(hi.engine) + "-" + dirName(hi.name);
+            for (int n = 2; !ids.add(id.toLowerCase(java.util.Locale.ROOT)); n++) {
+                id = dirName(hi.engine) + "-" + dirName(hi.name) + "-" + n;
+            }
+            hi.id = id;
+        }
+        // Hosts that share the default legacy app base would each deploy the applications placed there for the
+        // others: each gets its own. Next to a Host that configured that directory, the attribute is set at once, so
+        // that an empty Host does not deploy the other's applications either.
+        Map<Path, List<HostInfo>> sharing = new LinkedHashMap<>();
+        for (HostInfo hi : out) {
+            if (hi.outLegacyAppBase != null) {
+                sharing.computeIfAbsent(hi.outLegacyAppBase, k -> new ArrayList<>()).add(hi);
+            }
+        }
+        Set<String> taken = new java.util.HashSet<>();
+        for (HostInfo hi : out) {
+            if (hi.outAppBase != null) {
+                taken.add(dirKey(hi.outAppBase));
+            }
+            List<HostInfo> with = hi.outLegacyAppBase == null ? List.of() : sharing.get(hi.outLegacyAppBase);
+            if (hi.outLegacyAppBase != null && !(hi.defaultLegacyAppBase && with.size() > 1)) {
+                taken.add(dirKey(hi.outLegacyAppBase));
+            }
         }
         for (HostInfo hi : out) {
-            if (hi.defaultLegacyAppBase && sharing.get(hi.outLegacyAppBase) > 1) {
-                hi.legacyAppBase = "webapps-javaee-" + hi.id;
+            if (hi.outAppBase == null) {
+                String name = generated("appbase-", hi, taken);
+                hi.outAppBase = outBase.resolve(name);
+                relocate(hi, "appBase", hi.appBase, name, hi.outAppBase, "migrated applications");
+            }
+            if (hi.outLegacyAppBase == null) {
+                String old = hi.legacyAppBase;
+                hi.legacyAppBase = generated("webapps-javaee-", hi, taken);
+                hi.outLegacyAppBase = outBase.resolve(hi.legacyAppBase);
+                relocate(hi, "legacyAppBase", old, hi.legacyAppBase, hi.outLegacyAppBase,
+                        "applications for conversion at deployment");
+            } else if (hi.defaultLegacyAppBase && sharing.get(hi.outLegacyAppBase).size() > 1) {
+                boolean configured = sharing.get(hi.outLegacyAppBase).stream().anyMatch(o -> !o.defaultLegacyAppBase);
+                hi.sharedLegacyAppBase = hi.legacyAppBase;
+                hi.legacyAppBase = generated("webapps-javaee-", hi, taken);
                 hi.outLegacyAppBase = outBase.resolve(hi.legacyAppBase);
                 hi.setLegacyAppBase = true;
+                if (configured) {
+                    useLegacyAppBase(hi);
+                }
             }
         }
         return out;
+    }
+
+    /** A directory of the new CATALINA_BASE for {@code hi}, not used by any other Host. */
+    private String generated(String prefix, HostInfo hi, Set<String> taken) {
+        String name = prefix + hi.id;
+        for (int n = 2; !taken.add(dirKey(outBase.resolve(name))); n++) {
+            name = prefix + hi.id + "-" + n;
+        }
+        return name;
+    }
+
+    /** Compares directories the way a case-insensitive file system would, to stay clear of both kinds. */
+    private static String dirKey(Path dir) {
+        return dir.toAbsolutePath().normalize().toString().toLowerCase(java.util.Locale.ROOT);
     }
 
     /** An app base outside CATALINA_BASE: the migration must not write there, nor the new Host deploy from there. */
@@ -162,10 +206,20 @@ public final class WebappMigrator {
 
     /** Before the first application goes to the legacy app base of {@code h}: makes the new Host use it. */
     private void useLegacyAppBase(HostInfo h) {
-        if (h.setLegacyAppBase) {
-            pendingXmlPatches.computeIfAbsent(outConf.resolve("server.xml"), k -> new LinkedHashMap<>())
-                    .put("Engine[name=" + h.engine + "]/Host[name=" + h.name + "]@legacyAppBase", h.legacyAppBase);
+        if (h.setLegacyAppBase && pendingXmlPatches.computeIfAbsent(outConf.resolve("server.xml"),
+                k -> new LinkedHashMap<>()).put("Engine[name=" + h.engine + "]/Host[name=" + h.name
+                + "]@legacyAppBase", h.legacyAppBase) == null) {
+            ctx.add(Rules.APP_DESTINATION.finding(Severity.INFO).file("conf/server.xml").fixed(true).message("Host "
+                    + h.name + " of Engine " + h.engine + " would share " + h.sharedLegacyAppBase + " with another "
+                    + "Host and deploy the applications placed there for it: its legacyAppBase becomes "
+                    + h.legacyAppBase).build());
         }
+    }
+
+    /** The name Tomcat deploys a WAR or directory under: shop.war and shop are both "shop", shop##2 its version 2. */
+    static String deploymentName(String fileName) {
+        return fileName.toLowerCase(java.util.Locale.ROOT).endsWith(".war")
+                ? fileName.substring(0, fileName.length() - 4) : fileName;
     }
 
     /** A directory name made of an engine or host name. */
@@ -178,18 +232,30 @@ public final class WebappMigrator {
      * already went there: two hosts whose app bases map to one directory, or two external applications of the same
      * name.
      */
-    private boolean claim(Path dest, Path src, String label, Report.AppSummary sum) {
-        Path key = dest.toAbsolutePath().normalize();
-        Path first = destinations.putIfAbsent(key, src);
-        if (first == null || first.equals(src)) {
+    private boolean claim(Path dest, AppEntry a, String label, Report.AppSummary sum) throws IOException {
+        Path first = destinations.putIfAbsent(destinationKey(dest), a.src);
+        if (first == null || first.equals(a.src)) {
             return true;
         }
-        ctx.add(Rules.APP_DESTINATION.finding(Severity.ERROR).file(label).message("Not migrated: " + key
-                + " already holds " + first + "; give the hosts separate app bases or rename one of the applications")
-                .build());
+        ctx.add(Rules.APP_DESTINATION.finding(Severity.ERROR).file(label).message("Not migrated: "
+                + dest.toAbsolutePath().normalize() + " would deploy as the same application as " + first
+                + "; give the hosts separate app bases or rename one of the applications").build());
         sum.action = "not migrated: its destination holds another application";
         ctx.report.addApp(sum);
+        disableDescriptor(a, Rules.APP_DESTINATION, "the application was not migrated");
         return false;
+    }
+
+    /** Whether {@code dest} is free for {@code src}. */
+    private boolean free(Path dest, Path src) {
+        Path first = destinations.get(destinationKey(dest));
+        return first == null || first.equals(src);
+    }
+
+    /** Tomcat deploys shop.war and shop/ as the same application (/shop); shop##2 is another version of it. */
+    private static Path destinationKey(Path dest) {
+        Path normalized = dest.toAbsolutePath().normalize();
+        return normalized.resolveSibling(deploymentName(FileUtil.fileName(normalized)));
     }
 
     public List<AppEntry> apps(HostInfo h) throws IOException {
@@ -220,6 +286,11 @@ public final class WebappMigrator {
                 XmlDocument doc = XmlDocument.parse(FileUtil.read(d));
                 String docBase = doc.root().attr("docBase");
                 if (docBase == null) {
+                    // the application of that name in the app base
+                    AppEntry a = byName.get(name);
+                    if (a != null && !a.external) {
+                        a.descriptor = d;
+                    }
                     continue;
                 }
                 Path db = Paths.get(ctx.resolve(docBase));
@@ -276,17 +347,21 @@ public final class WebappMigrator {
         boolean legacyUsed = false;
         for (HostInfo h : hosts) {
             Set<String> present = new LinkedHashSet<>();
+            Map<String, Path> staged = staged(h);
             for (AppEntry a : apps(h)) {
                 present.add(a.name);
+                Path original = a.external ? null : staged.get(FileUtil.fileName(a.src));
                 if (a.packaged) {
                     packagedApp(a);
                 } else if (STOCK_APPS.contains(a.name) && isStock(a) && !a.external) {
                     stockApp(a, targetHome);
+                } else if (original != null) {
+                    convertedByTomcat(a, original);
                 } else {
                     legacyUsed |= userApp(a);
                 }
             }
-            legacyUsed |= legacyApps(h);
+            legacyUsed |= legacyApps(h, staged);
             removeUnusedStockApps(h, present);
         }
         if (legacyUsed) {
@@ -445,13 +520,12 @@ public final class WebappMigrator {
         analyzer.analyze(scan, label, false, sum);
         AppAnalyzer.Namespace ns = AppAnalyzer.namespace(scan);
         boolean convert = ctx.toJakarta() && (ns == AppAnalyzer.Namespace.JAVAX || ns == AppAnalyzer.Namespace.MIXED);
-        Path dest = a.external ? externalDir().resolve(FileUtil.fileName(a.src))
-                : a.host.outAppBase.resolve(FileUtil.fileName(a.src));
+        Path dest = a.external ? externalDest(a) : a.host.outAppBase.resolve(FileUtil.fileName(a.src));
         boolean legacy = false;
         Options.AppsMode mode = ctx.options.appsMode;
-        OpenText.Detection vendor = OpenText.detectApp(a.name, a.src, scan);
+        OpenText.Detection vendor = ctx.options.vendorChecks ? OpenText.detectApp(a.name, a.src, scan) : null;
         if (vendor != null) {
-            Options.AppsMode vendorMode = vendorApp(a, vendor, convert, label, sum);
+            Options.AppsMode vendorMode = vendorApp(a, vendor, convert, label, sum, ctx.options.appsMode);
             if (vendorMode == null) {
                 ctx.report.addApp(sum);
                 return false;
@@ -461,7 +535,7 @@ public final class WebappMigrator {
         Path legacyDir = a.host.outLegacyAppBase.resolve(FileUtil.fileName(a.src));
         boolean placed = mode != Options.AppsMode.SKIP && !(a.external && !convert);
         boolean toLegacy = placed && mode == Options.AppsMode.LEGACY && !a.external && convert;
-        if (placed && !claim(toLegacy ? legacyDir : dest, a.src, label, sum)) {
+        if (placed && !claim(toLegacy ? legacyDir : dest, a, label, sum)) {
             return false;
         }
         if (mode == Options.AppsMode.SKIP) {
@@ -535,23 +609,24 @@ public final class WebappMigrator {
 
     /**
      * Applies the vendor policy to a recognized OpenText application: reports what OpenText published for the target
-     * line and, by default, does not deploy javax applications in a jakarta instance (OpenText supports its own
-     * releases, not converted copies).
+     * line. What OpenText does not support (a converted copy of its application) is migrated anyway, with a warning,
+     * unless --vendor-apps skip leaves the OpenText applications out.
      *
-     * @return how to handle the application, or null when it is not deployed
+     * @return how to handle the application, or null when it is left out
      */
     private Options.AppsMode vendorApp(AppEntry a, OpenText.Detection vendor, boolean convert, String label,
-            Report.AppSummary sum) throws IOException {
+            Report.AppSummary sum, Options.AppsMode fallback) throws IOException {
         ctx.vendorApps.add(vendor);
         sum.product = vendor.label();
-        OpenText.Advice advice = OpenText.advise(vendor, convert, ctx.sourceVersion, ctx.targetVersion, ctx.minor());
-        Options.VendorMode vm = ctx.options.vendorApps;
-        if (!advice.deploy && vm != Options.VendorMode.AUTO && vm != Options.VendorMode.SKIP) {
-            ctx.add(Rules.VENDOR_APP.finding(Severity.WARNING).file(label).message(vendor.label() + " is handled with "
-                    + "--vendor-apps " + vm.name().toLowerCase() + ", although OpenText does not support converted "
-                    + "copies of its applications; use the result for tests only and install the OpenText release for "
-                    + "Tomcat " + ctx.targetVersion.line() + " in production").build());
+        // an application of your own that bundles OpenText classes is handled like your other applications
+        Options.VendorMode vm = vendor.product == OpenText.Product.OTHER ? Options.VendorMode.AUTO
+                : ctx.options.vendorApps;
+        if (vm == Options.VendorMode.SKIP) {
+            ctx.add(Rules.VENDOR_APP.finding(Severity.WARNING).file(label).message(OpenText.leftOut(vendor,
+                    ctx.targetVersion)).build());
         } else {
+            OpenText.Advice advice = OpenText.advise(vendor, convert, ctx.sourceVersion, ctx.targetVersion,
+                    ctx.minor());
             ctx.add(Rules.VENDOR_APP.finding(advice.severity).file(label).message(advice.message).build());
         }
         if (!vendor.settings.isEmpty()) {
@@ -561,10 +636,10 @@ public final class WebappMigrator {
                     .label + " keeps settings in WEB-INF/web.xml, which a newly deployed " + a.name + " application "
                     + "replaces; re-apply them afterwards: " + sb).build());
         }
-        if (vm == Options.VendorMode.SKIP || vm == Options.VendorMode.AUTO && !advice.deploy) {
-            sum.action = vm == Options.VendorMode.SKIP ? "skipped (--vendor-apps skip)"
-                    : "not deployed: install the OpenText release for Tomcat " + ctx.targetVersion.line();
-            disableDescriptor(a);
+        if (vm == Options.VendorMode.SKIP) {
+            sum.action = "skipped (--vendor-apps skip)";
+            disableDescriptor(a, Rules.VENDOR_APP, "the application is skipped (--vendor-apps skip); the OpenText "
+                    + "installer writes a new descriptor");
             return null;
         }
         switch (vm) {
@@ -575,12 +650,16 @@ public final class WebappMigrator {
             case COPY:
                 return Options.AppsMode.COPY;
             default:
-                return ctx.options.appsMode;
+                return fallback;
         }
     }
 
-    /** Renames the migrated context descriptor of an application that is not deployed, so Tomcat ignores it. */
-    private void disableDescriptor(AppEntry a) throws IOException {
+    /**
+     * Renames the migrated context descriptor of an application that is not deployed, so that the new Tomcat does not
+     * deploy the old application through it.
+     */
+    private void disableDescriptor(AppEntry a, io.github.tomcatupgrader.rules.Rule rule, String why)
+            throws IOException {
         if (a.descriptor == null || !a.descriptor.startsWith(srcConf)) {
             return;
         }
@@ -593,9 +672,9 @@ public final class WebappMigrator {
         }
         if (ctx.options.dryRun || migrated) {
             // a planned change in a dry run, like the other automatic edits
-            ctx.add(Rules.VENDOR_APP.finding(Severity.INFO).file(rel).fixed(true).message("Context descriptor "
-                    + "renamed to " + FileUtil.fileName(out) + ".disabled so that the new Tomcat does not deploy the "
-                    + "old application; the OpenText installer writes a new one").build());
+            ctx.add(rule.finding(Severity.INFO).file(rel).fixed(true).message("Context descriptor renamed to "
+                    + FileUtil.fileName(out) + ".disabled so that the new Tomcat does not deploy the old application: "
+                    + why).build());
         }
     }
 
@@ -604,38 +683,122 @@ public final class WebappMigrator {
     }
 
     /**
-     * The applications a Tomcat 10 or later installation deploys from its legacy app base, converting them first: they
-     * go to the legacy app base of the new Host, with their descriptors migrated (Tomcat converts only the namespace).
-     * Returns true when any was carried over.
+     * Where the copy of an external application goes: external-apps/&lt;file name&gt;, or below a directory of its
+     * Host when another application has that name (Tomcat does not deploy from there: the descriptor points to it).
      */
-    private boolean legacyApps(HostInfo h) throws IOException {
+    private Path externalDest(AppEntry a) {
+        String fn = FileUtil.fileName(a.src);
+        Path dest = externalDir().resolve(fn);
+        if (free(dest, a.src)) {
+            return dest;
+        }
+        String name = deploymentName(fn);
+        dest = externalDir().resolve(a.host.id).resolve(fn);
+        for (int n = 2; !free(dest, a.src); n++) {
+            dest = externalDir().resolve(a.host.id).resolve(name + "-" + n + fn.substring(name.length()));
+        }
+        return dest;
+    }
+
+    /** A path of the old installation as the report shows it: relative to CATALINA_BASE when inside. */
+    private String shown(Path p) {
+        return p.startsWith(srcBase) ? FileUtil.rel(srcBase, p) : p.toString();
+    }
+
+    /** The context descriptor of application {@code name} of {@code h} when it sets no docBase, or null. */
+    private static Path plainDescriptor(HostInfo h, String name) {
+        Path d = h.srcXmlBase.resolve(name + ".xml");
+        if (!Files.isRegularFile(d)) {
+            return null;
+        }
+        try {
+            return XmlDocument.parse(FileUtil.read(d)).root().attr("docBase") == null ? d : null;
+        } catch (IOException | RuntimeException e) {
+            return null;
+        }
+    }
+
+    /** The WARs and directories of the legacy app base of {@code h}, when Tomcat deploys from there (10 and later). */
+    private List<Path> legacyEntries(HostInfo h) throws IOException {
+        List<Path> out = new ArrayList<>();
         if (ctx.sourceVersion == null || !ctx.sourceVersion.isJakarta() || !Files.isDirectory(h.srcLegacyAppBase)
                 || h.srcLegacyAppBase.equals(h.srcAppBase)) {
-            return false;
+            return out;
         }
-        boolean placed = false;
         for (Path p : FileUtil.list(h.srcLegacyAppBase)) {
             String fn = FileUtil.fileName(p);
-            if (fn.startsWith(".") || !(Files.isDirectory(p) || fn.toLowerCase(java.util.Locale.ROOT).endsWith(".war"))) {
-                continue;
+            if (!fn.startsWith(".") && (Files.isDirectory(p) || fn.toLowerCase(java.util.Locale.ROOT).endsWith(".war"))) {
+                out.add(p);
             }
+        }
+        return out;
+    }
+
+    /**
+     * The originals in the legacy app base that Tomcat converts into the app base, by file name. Like Tomcat, only
+     * those newer than the file or directory of the same name in the app base: an older one is not converted again.
+     */
+    private Map<String, Path> staged(HostInfo h) throws IOException {
+        Map<String, Path> out = new LinkedHashMap<>();
+        for (Path p : legacyEntries(h)) {
+            Path converted = h.srcAppBase.resolve(FileUtil.fileName(p));
+            if (!Files.exists(converted) || Files.getLastModifiedTime(p).compareTo(Files.getLastModifiedTime(converted)) > 0) {
+                out.put(FileUtil.fileName(p), p);
+            }
+        }
+        return out;
+    }
+
+    /** An application in the app base that Tomcat replaces with the conversion of a newer original. */
+    private void convertedByTomcat(AppEntry a, Path original) {
+        Report.AppSummary sum = summary(a, Files.isDirectory(a.src) ? "dir" : "war");
+        String label = shown(a.src);
+        String from = shown(original);
+        sum.action = "not migrated: Tomcat replaces it with the conversion of " + from;
+        ctx.add(Rules.APP_CONVERTED.finding(Severity.INFO).file(label).message("Not migrated: at its next start Tomcat "
+                + "replaces it with a conversion of " + from + ", which is newer; that original is migrated instead")
+                .build());
+        ctx.report.addApp(sum);
+    }
+
+    /**
+     * The applications a Tomcat 10 or later installation deploys from its legacy app base, converting them first: they
+     * go to the legacy app base of the new Host, with their descriptors migrated (Tomcat converts only the namespace),
+     * or, with --apps convert or --vendor-apps convert, into its app base, converted ahead of time. Returns true when
+     * any was carried over to the legacy app base.
+     */
+    private boolean legacyApps(HostInfo h, Map<String, Path> staged) throws IOException {
+        boolean placed = false;
+        for (Path p : legacyEntries(h)) {
+            String fn = FileUtil.fileName(p);
+            String label = shown(p);
             AppEntry a = new AppEntry();
             a.host = h;
             a.name = Files.isDirectory(p) ? fn : fn.substring(0, fn.length() - 4);
             a.src = p;
             a.contextPath = contextPath(a.name);
+            a.descriptor = plainDescriptor(h, a.name);
             Report.AppSummary sum = summary(a, Files.isDirectory(p) ? "dir" : "war");
-            String label = p.startsWith(srcBase) ? FileUtil.rel(srcBase, p) : p.toString();
+            if (!staged.containsKey(fn)) {
+                // nor does Tomcat convert it again
+                String newer = shown(h.srcAppBase.resolve(fn));
+                sum.action = "not migrated: Tomcat deploys " + newer + " instead";
+                ctx.add(Rules.APP_CONVERTED.finding(Severity.INFO).file(label).message("Not migrated: Tomcat converts "
+                        + "it only when it is newer than " + newer + ", which it deploys instead").build());
+                ctx.report.addApp(sum);
+                continue;
+            }
             Log.info("    application %s (%s, converted by Tomcat at deployment)", a.name, label);
             ArchiveScanner.Result scan = new ArchiveScanner(Namespaces.profile(ctx.options.profile)).scan(p);
             analyzer.analyze(scan, label, false, sum);
-            Options.AppsMode mode = ctx.options.appsMode;
-            OpenText.Detection vendor = OpenText.detectApp(a.name, p, scan);
+            AppAnalyzer.Namespace ns = AppAnalyzer.namespace(scan);
+            boolean javax = ns == AppAnalyzer.Namespace.JAVAX || ns == AppAnalyzer.Namespace.MIXED;
+            // they stay staged unless --apps asks for something else
+            Options.AppsMode mode = ctx.options.appsModeSet ? ctx.options.appsMode : Options.AppsMode.LEGACY;
+            OpenText.Detection vendor = ctx.options.vendorChecks ? OpenText.detectApp(a.name, p, scan) : null;
             if (vendor != null) {
                 // the same vendor policy as for applications in the app base
-                AppAnalyzer.Namespace ns = AppAnalyzer.namespace(scan);
-                mode = vendorApp(a, vendor, ns == AppAnalyzer.Namespace.JAVAX || ns == AppAnalyzer.Namespace.MIXED,
-                        label, sum);
+                mode = vendorApp(a, vendor, javax, label, sum, mode);
                 if (mode == null) {
                     ctx.report.addApp(sum);
                     continue;
@@ -646,8 +809,31 @@ public final class WebappMigrator {
                 ctx.report.addApp(sum);
                 continue;
             }
+            if (mode == Options.AppsMode.CONVERT && javax) {
+                // converted ahead of time into the app base, where Tomcat would have put its conversion
+                Path dest = h.outAppBase.resolve(fn);
+                if (!claim(dest, a, label, sum)) {
+                    continue;
+                }
+                if (!ctx.options.dryRun) {
+                    Files.createDirectories(dest.getParent());
+                    converter.convert(p, dest);
+                    converter.migrateDescriptors(dest, label);
+                } else {
+                    converter.planDescriptors(p, label, true);
+                }
+                sum.action = (ctx.options.dryRun ? "would be converted" : "converted") + " to jakarta into "
+                        + FileUtil.rel(outBase, h.outAppBase);
+                sum.output = FileUtil.rel(outBase, dest);
+                ctx.add(Rules.APP_CONVERTED.finding(Severity.INFO).file(label).fixed(true).message((ctx.options.dryRun
+                        ? "Would convert " : "Converted ") + a.name + " ahead of time into " + FileUtil.rel(outBase,
+                        h.outAppBase) + "/ instead of leaving it to Tomcat (javax packages: "
+                        + ArchiveScanner.summarize(scan.javaxPackages, 6) + ")").build());
+                ctx.report.addApp(sum);
+                continue;
+            }
             Path dest = h.outLegacyAppBase.resolve(fn);
-            if (!claim(dest, p, label, sum)) {
+            if (!claim(dest, a, label, sum)) {
                 continue;
             }
             useLegacyAppBase(h);

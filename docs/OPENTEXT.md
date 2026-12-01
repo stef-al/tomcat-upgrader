@@ -16,14 +16,18 @@ and forum answers, listed under [Sources](#sources).
 
 | Situation | Default (`--vendor-apps auto`) |
 |---|---|
-| Major upgrade, OpenText application built for javax | Not deployed in the new instance (ERROR O901), its context descriptor is renamed to `*.xml.disabled`; the report says which release of the product supports the target line, as far as published |
+| Major upgrade, OpenText application built for javax | Migrated like your other applications (`--apps`, converted by default) with WARNING O901: OpenText does not support the converted copy, so use it for tests; the report says which release of the product supports the target line, as far as published |
 | Major upgrade, OpenText application already jakarta | Deployed as is; WARNING O901 when OpenText's published notes do not cover the target line (most products and Tomcat 11) |
 | Patch upgrade within a line | Deployed as is; INFO O901 |
-| Your own application that bundles OpenText classes (e.g. the OTDS client) | Converted like your other applications; WARNING to prefer jakarta releases of the bundled OpenText libraries |
+| Your own application that bundles OpenText classes (e.g. the OTDS client) | Handled like your other applications (`--apps`), whatever `--vendor-apps` says; WARNING to prefer jakarta releases of the bundled OpenText libraries |
 | OpenText jar in Tomcat's `lib/` | Migrated like other server libraries; reported with the product (O901) |
 
-`--vendor-apps convert`, `legacy` or `copy` handle OpenText applications like `--apps` does, for tests (WARNING O901:
-not supported by OpenText); `--vendor-apps skip` leaves them all out.
+`--vendor-apps convert`, `legacy` or `copy` handle OpenText applications like `--apps` does, whatever `--apps` says;
+with `convert`, the OpenText applications that a Tomcat 10 or 11 installation deploys from `webapps-javaee` are
+converted ahead of time too. `--vendor-apps skip` leaves them all out of the new instance and renames their context
+descriptors to `*.xml.disabled`, for installing the OpenText releases for the target line with the OpenText
+installers. `--no-vendor-checks` turns the recognition off altogether: no O9xx findings, and OpenText applications are
+handled like any other application.
 
 Around the applications, the tool checks:
 
@@ -67,7 +71,8 @@ is found the advice is given without a version.
 2. For OTDS and the Content Server components, install the OpenText releases that support Tomcat 10.1 into a new
    Tomcat 10.1 instance (OTDS 23.1 or later; Extended ECM / Content Server CE 23.3 or later). tomcat-upgrader migrates
    the instance itself (server.xml, connectors, TLS, JVM options, the Windows service or systemd unit) and reports the
-   settings to re-apply; the OpenText installers deploy the applications.
+   settings to re-apply; the OpenText installers deploy the applications (`--vendor-apps skip` leaves the old ones
+   out of the new instance; by default they are converted for tests).
 3. Move to Tomcat 11 only when the release notes of each OpenText product list it (Documentum 25.4 does).
 
 ## How this was tested
@@ -78,8 +83,9 @@ product was available. Images of OTDS and Extended ECM that individuals re-uploa
 - The `opentext` end-to-end scenario builds a Tomcat 9 installation with stand-ins laid out as OpenText installs them
   (OTDS context descriptor into an installation directory, CWS with `LivelinkServer`, Archive Center and Brava! native
   library paths, Imaging Web Viewer with an HTTP/2 connector, an application of your own bundling OTDS client classes)
-  and migrates it to Tomcat 11.0.29, with `--vendor-apps convert`, and as a patch upgrade to 9.0.124, starting each
-  result on the official Apache distributions.
+  and migrates it to Tomcat 11.0.29 (by default, with `--vendor-apps skip` and with `--no-vendor-checks`), to 10.1
+  with the OpenText applications in `webapps-javaee` and from there to 11.0.29 with `--vendor-apps convert`, and as a
+  patch upgrade to 9.0.124, starting the results on the official Apache distributions.
 - With network access it adds a real OpenText component: the AppWorks Gateway Tomcat listener
   (`com.opentext.otag.tomcat:otag-tomcat-listener:16.3.0`, published by OpenText on Maven Central). It is kept in
   `lib/`, reported as using only Tomcat's stable API, and the migrated Tomcat 11.0.29 logs its `after_start` event.
