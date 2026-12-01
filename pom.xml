@@ -25,7 +25,8 @@
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <maven.compiler.release>11</maven.compiler.release>
     <jakartaee-migration.version>1.0.13</jakartaee-migration.version>
-    <!-- reproducible jars: rebuilding unchanged sources gives a byte-identical dist/tomcat-upgrader.jar -->
+    <!-- reproducible jars: rebuilding unchanged sources with the same JDK gives a byte-identical
+         dist/tomcat-upgrader.jar (compressed bytes depend on the JDK's zlib) -->
     <project.build.outputTimestamp>2026-12-01T00:00:00Z</project.build.outputTimestamp>
     <junit.version>5.11.4</junit.version>
     <main.class>io.github.tomcatupgrader.cli.Main</main.class>

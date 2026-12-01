@@ -93,6 +93,25 @@ report_value() { # report key: the first word of the value of the "| key | value
 served() { # url text: GET url answers with text
     curl -s --noproxy '*' --max-time 5 "$1" | grep -q -- "$2"
 }
+plan() { # output options...: dry run of the migration into output that follows; report in output-plan
+    local o=$1
+    shift
+    $TCU analyze "$@" --output "$o" --report-dir "$o-plan" > "$OUT/$CURRENT-plan.log" 2>&1
+    check "dry run wrote nothing" absent "$o"
+}
+same_plan() { # output: the migration reported exactly the findings its dry run planned (verification aside)
+    python3 -I - "$1-plan/migration-report.json" "$1/upgrade-report/migration-report.json" <<'PY'
+import json, re, sys
+PAST = {"convert": "Converted ", "migrate": "Migrated "}
+def findings(path):
+    with open(path, encoding="utf-8") as f:
+        found = json.load(f)["findings"]
+    return sorted((x["rule"], x["severity"], x["fixed"], x["file"] or "",
+                   re.sub(r"^Would (convert|migrate) ", lambda m: PAST[m.group(1)], x["message"] or ""))
+                  for x in found if x["rule"] != "V701")
+sys.exit(0 if findings(sys.argv[1]) == findings(sys.argv[2]) else 1)
+PY
+}
 
 echo "== building fixtures"
 TC9_HOME=$TC9_HOME TC101_HOME=$TC101_HOME "$HERE/make-fixtures.sh" "$FX" > "$WORK/fixtures.log" 2>&1 \
@@ -107,10 +126,12 @@ if want tarball101; then
     CURRENT=tarball101
     echo "== $CURRENT: Tomcat 9 tarball -> 10.1"
     O="$OUT/$CURRENT"
+    plan "$O" --source "$FX/tc9-tarball" --target-home "$TC101_HOME" --java-home "$TARGET_JAVA"
     tcu migrate --source "$FX/tc9-tarball" --output "$O" --target-home "$TC101_HOME" --java-home "$TARGET_JAVA" \
         --verify $PROBES
     R="$O/upgrade-report/migration-report.md"
     check "exit code 2 (open errors: removed Servlet APIs)" rc_is 2
+    check "dry run planned exactly what the migration did" same_plan "$O"
     check "migrated instance started" has "$R" "Migrated instance started"
     for p in /legacy-shop/hello /legacy-shop/index.jsp /legacy-shop/codec /reports/db /reports/index.jsp /external/ping \
         /static-site/css/site.css; do
@@ -151,10 +172,12 @@ if want tarball11; then
     CURRENT=tarball11
     echo "== $CURRENT: Tomcat 9 tarball -> 11.0"
     O="$OUT/$CURRENT"
+    plan "$O" --source "$FX/tc9-tarball" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA"
     tcu migrate --source "$FX/tc9-tarball" --output "$O" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" \
         --verify $PROBES
     R="$O/upgrade-report/migration-report.md"
     check "exit code 2" rc_is 2
+    check "dry run planned exactly what the migration did" same_plan "$O"
     check "migrated instance started" has "$R" "Migrated instance started"
     check "GET /legacy-shop/index.jsp -> 200 (JSTL 1.2 converted)" has "$R" "GET /legacy-shop/index.jsp -> HTTP 200"
     check "GET /reports/db -> 200" has "$R" "GET /reports/db -> HTTP 200"
@@ -172,9 +195,12 @@ if want split11; then
     CURRENT=split11
     echo "== $CURRENT: Tomcat 10.1 with separate CATALINA_BASE -> 11.0"
     O="$OUT/$CURRENT"
+    plan "$O" --source "$FX/tc101-home" --source-base "$FX/tc101-base" --target-home "$TC11_HOME" \
+        --java-home "$TARGET_JAVA" --systemd-unit "$FX/tc101.service"
     tcu migrate --source "$FX/tc101-home" --source-base "$FX/tc101-base" --output "$O" --target-home "$TC11_HOME" \
         --java-home "$TARGET_JAVA" --systemd-unit "$FX/tc101.service" --verify --probe /modern-api/status
     R="$O/upgrade-report/migration-report.md"
+    check "dry run planned exactly what the migration did" same_plan "$O"
     check "migrated instance started" has "$R" "Migrated instance started"
     check "GET /modern-api/status -> 200" has "$R" "GET /modern-api/status -> HTTP 200"
     check "target CATALINA_HOME not written to" absent "$TC11_HOME/lib/custom-valve.jar"
@@ -191,9 +217,11 @@ if want debian; then
     CURRENT=debian
     echo "== $CURRENT: Debian tomcat9 package layout -> tomcat10 (10.1)"
     O="$OUT/$CURRENT"
+    plan "$O" --source "$FX/debian-root/var/lib/tomcat9" --target-home "$TC101_HOME" --java-home "$TARGET_JAVA"
     tcu migrate --source "$FX/debian-root/var/lib/tomcat9" --output "$O" --target-home "$TC101_HOME" \
         --java-home "$TARGET_JAVA" --verify
     R="$O/upgrade-report/migration-report.md"
+    check "dry run planned exactly what the migration did" same_plan "$O"
     check "migrated instance started" has "$R" "Migrated instance started"
     check "staged /etc/tomcat10/server.xml" exists "$O/etc/tomcat10/server.xml"
     check "staged /etc/default/tomcat10" exists "$O/etc/default/tomcat10"
@@ -212,8 +240,11 @@ if want windows; then
     CURRENT=windows
     echo "== $CURRENT: Tomcat 9 Windows service -> 11.0"
     O="$OUT/$CURRENT"
+    plan "$O" --source "$FX/tc9-windows" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" \
+        --windows-service-export "$FX/tomcat9-service.reg"
     tcu migrate --source "$FX/tc9-windows" --output "$O" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" \
         --windows-service-export "$FX/tomcat9-service.reg"
+    check "dry run planned exactly what the migration did" same_plan "$O"
     S="$O/bin/install-service-Tomcat11.bat"
     check "service script written" exists "$S"
     check "service script updates Tomcat11" has "$S" "//US//Tomcat11"
@@ -279,9 +310,11 @@ if want minor9 && [ -n "${TC9_NEW_HOME:-}" ]; then
     echo "== $CURRENT: Tomcat 9 patch upgrade (--target-home of a newer 9.0.x)"
     O="$OUT/$CURRENT"
     # no --java-home: the installation keeps its Java 8 (setenv.sh), so JVM options must stay valid for Java 8
+    plan "$O" --source "$FX/tc9-tarball" --target-home "$TC9_NEW_HOME"
     tcu migrate --source "$FX/tc9-tarball" --output "$O" --target-home "$TC9_NEW_HOME" --verify \
         --probe /legacy-shop/hello --probe /legacy-shop/codec --probe /external/ping --probe /static-site/css/site.css
     R="$O/upgrade-report/migration-report.md"
+    check "dry run planned exactly what the migration did" same_plan "$O"
     check "minor upgrade detected" has "$R" "Upgrade type | minor"
     check "migrated instance started" has "$R" "Migrated instance started"
     for p in /legacy-shop/hello /legacy-shop/codec /external/ping /static-site/css/site.css; do
@@ -302,9 +335,12 @@ if want minor101 && [ -n "${TC101_NEW_HOME:-}" ]; then
     CURRENT=minor101
     echo "== $CURRENT: Tomcat 10.1 patch upgrade with separate CATALINA_BASE"
     O="$OUT/$CURRENT"
+    plan "$O" --source "$FX/tc101-home" --source-base "$FX/tc101-base" --target-home "$TC101_NEW_HOME" \
+        --java-home "$TARGET_JAVA"
     tcu migrate --source "$FX/tc101-home" --source-base "$FX/tc101-base" --output "$O" --target-home "$TC101_NEW_HOME" \
         --java-home "$TARGET_JAVA" --verify --probe /modern-api/status
     R="$O/upgrade-report/migration-report.md"
+    check "dry run planned exactly what the migration did" same_plan "$O"
     check "exit code 0" rc_is 0
     check "minor upgrade detected" has "$R" "Upgrade type | minor"
     check "migrated instance started" has "$R" "Migrated instance started"
@@ -336,9 +372,11 @@ if want opentext; then
         || { echo "OpenText fixture build failed, see $WORK/fixtures.log" >&2; exit 1; }
     S="$FX/opentext/ot-tc9"
     O="$OUT/$CURRENT-11"
+    plan "$O" --source "$S" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA"
     tcu migrate --source "$S" --output "$O" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" --verify \
         --probe /portal/home
     R="$O/upgrade-report/migration-report.md"
+    check "dry run planned exactly what the migration did" same_plan "$O"
     check "exit code 2 (OpenText releases for Tomcat 11 needed)" rc_is 2
     check "OTDS recognized with its version" has "$R" "OpenText Directory Services (OTDS) 21.2.0"
     check "OTDS: what OpenText published for Tomcat 10.1" has "$R" "Tomcat 10.1 needs OTDS 23.1 or later"
@@ -359,17 +397,21 @@ if want opentext; then
         V=$(report_value "$R" "Verification directory")
         check "OpenText listener ran on Tomcat 11 (after_start event)" grep -q 'after_start' "$V/logs/console.log"
     fi
+    plan "$O-convert" --source "$S" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" --vendor-apps convert
     tcu migrate --source "$S" --output "$O-convert" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" \
         --vendor-apps convert --verify --probe /cws/ping --probe /otdsws/health
     R="$O-convert/upgrade-report/migration-report.md"
+    check "--vendor-apps convert: dry run planned exactly what the migration did" same_plan "$O-convert"
     check "--vendor-apps convert: marked as test only" has "$R" "use the result for tests only"
     check "--vendor-apps convert: converted CWS answers" has "$R" "GET /cws/ping -> HTTP 200"
     check "--vendor-apps convert: OTDS copy answers" has "$R" "GET /otdsws/health -> HTTP 200"
     if [ -n "${TC9_NEW_HOME:-}" ]; then
         O="$OUT/$CURRENT-patch"
+        plan "$O" --source "$S" --target-home "$TC9_NEW_HOME" --java-home "$TARGET_JAVA"
         tcu migrate --source "$S" --output "$O" --target-home "$TC9_NEW_HOME" --java-home "$TARGET_JAVA" --verify \
             --probe /cws/ping --probe /otdsws/health --probe /archive/status
         R="$O/upgrade-report/migration-report.md"
+        check "patch upgrade: dry run planned exactly what the migration did" same_plan "$O"
         check "patch upgrade: exit code 0" rc_is 0
         check "patch upgrade: OpenText applications kept" exists "$O/webapps/cws"
         check "patch upgrade: OTDS descriptor still active" exists "$O/conf/Catalina/localhost/otdsws.xml"
@@ -385,11 +427,14 @@ if want download; then
     C="$WORK/download-cache"
     rm -rf "$C"
     mkdir -p "$C"
+    plan "$O" --source "$FX/tc9-tarball" --target 11.0 --cache-dir "$C" --java-home "$TARGET_JAVA"
+    check "dry run downloaded nothing" sh -c "[ -z \"\$(ls -A '$C')\" ]"
     tcu migrate --source "$FX/tc9-tarball" --output "$O" --target 11.0 --cache-dir "$C" --java-home "$TARGET_JAVA" \
         --verify --probe /legacy-shop/hello
     cp "$OUT/$CURRENT.log" "$OUT/$CURRENT-latest.log"
     R="$O/upgrade-report/migration-report.md"
     check "exit code 2 (as tarball11)" rc_is 2
+    check "dry run planned exactly what the migration did" same_plan "$O"
     check "newest 11.0 downloaded from dlcdn.apache.org" has "$OUT/$CURRENT-latest.log" \
         "Downloading https://dlcdn.apache.org/tomcat/tomcat-11/"
     check "archive and its checksum cached" glob_exists "$C/apache-tomcat-11.0.*.tar.gz.sha512"

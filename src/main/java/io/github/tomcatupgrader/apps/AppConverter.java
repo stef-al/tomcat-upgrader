@@ -20,6 +20,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
 
+import org.apache.tomcat.jakartaee.EESpecProfile;
 import org.apache.tomcat.jakartaee.EESpecProfiles;
 import org.apache.tomcat.jakartaee.Migration;
 
@@ -61,11 +62,7 @@ public final class AppConverter {
         Migration m = new Migration();
         m.setSource(source.toFile());
         m.setDestination(dest.toFile());
-        try {
-            m.setEESpecProfile(EESpecProfiles.valueOf(ctx.options.profile.toUpperCase()));
-        } catch (IllegalArgumentException e) {
-            m.setEESpecProfile(EESpecProfiles.TOMCAT);
-        }
+        m.setEESpecProfile(profile());
         if (dest.getParent() != null) {
             Files.createDirectories(dest.getParent());
         }
@@ -78,52 +75,68 @@ public final class AppConverter {
      * files changed.
      */
     public int migrateDescriptors(Path app, String label) throws IOException {
+        return descriptors(app, label, null, true);
+    }
+
+    /**
+     * The dry-run counterpart of {@link #migrateDescriptors}: reports the changes it would make to the descriptors of
+     * {@code app} and writes nothing. With {@code converted}, the descriptors are first converted to jakarta in memory
+     * the way {@link #convert} converts them, so the plan matches what a migration reports.
+     */
+    public int planDescriptors(Path app, String label, boolean converted) throws IOException {
+        return descriptors(app, label, converted ? profile() : null, false);
+    }
+
+    private int descriptors(Path app, String label, EESpecProfile convert, boolean write) throws IOException {
         Map<String, String> changed = new LinkedHashMap<>();
         if (Files.isDirectory(app)) {
-            Path ctxXml = app.resolve("META-INF/context.xml");
-            if (Files.isRegularFile(ctxXml)) {
-                FileUtil.Text t = FileUtil.readText(ctxXml);
-                String out = new ServerXmlMigrator(ctx).migrate(t.content, label + "!/META-INF/context.xml",
-                        ServerXmlMigrator.Kind.CONTEXT);
-                if (!out.equals(t.content)) {
-                    FileUtil.write(ctxXml, t, out);
-                    changed.put("META-INF/context.xml", out);
-                }
-            }
-            Path webXml = app.resolve("WEB-INF/web.xml");
-            if (Files.isRegularFile(webXml)) {
-                FileUtil.Text t = FileUtil.readText(webXml);
-                String out = new WebXmlMigrator(ctx).applyRules(t.content, label + "!/WEB-INF/web.xml", false);
-                if (!out.equals(t.content)) {
-                    FileUtil.write(webXml, t, out);
-                    changed.put("WEB-INF/web.xml", out);
+            for (String name : new String[] {"META-INF/context.xml", "WEB-INF/web.xml"}) {
+                Path file = app.resolve(name);
+                if (Files.isRegularFile(file)) {
+                    FileUtil.Text t = FileUtil.readText(file);
+                    String in = convert == null ? t.content : convert.convert(t.content);
+                    String out = descriptor(name, in, label);
+                    if (!out.equals(in)) {
+                        if (write) {
+                            FileUtil.write(file, t, out);
+                        }
+                        changed.put(name, out);
+                    }
                 }
             }
             return changed.size();
         }
         try (ZipFile z = new ZipFile(app.toFile())) {
-            ZipEntry ce = z.getEntry("META-INF/context.xml");
-            if (ce != null) {
-                String in = read(z, ce);
-                String out = new ServerXmlMigrator(ctx).migrate(in, label + "!/META-INF/context.xml",
-                        ServerXmlMigrator.Kind.CONTEXT);
-                if (!out.equals(in)) {
-                    changed.put("META-INF/context.xml", out);
-                }
-            }
-            ZipEntry we = z.getEntry("WEB-INF/web.xml");
-            if (we != null) {
-                String in = read(z, we);
-                String out = new WebXmlMigrator(ctx).applyRules(in, label + "!/WEB-INF/web.xml", false);
-                if (!out.equals(in)) {
-                    changed.put("WEB-INF/web.xml", out);
+            for (String name : new String[] {"META-INF/context.xml", "WEB-INF/web.xml"}) {
+                ZipEntry e = z.getEntry(name);
+                if (e != null) {
+                    String in = convert == null ? read(z, e) : convert.convert(read(z, e));
+                    String out = descriptor(name, in, label);
+                    if (!out.equals(in)) {
+                        changed.put(name, out);
+                    }
                 }
             }
         }
-        if (!changed.isEmpty()) {
+        if (write && !changed.isEmpty()) {
             replaceEntries(app, changed);
         }
         return changed.size();
+    }
+
+    private String descriptor(String name, String text, String label) {
+        return name.equals("WEB-INF/web.xml")
+                ? new WebXmlMigrator(ctx).applyRules(text, label + "!/" + name, false)
+                : new ServerXmlMigrator(ctx).migrate(text, label + "!/" + name, ServerXmlMigrator.Kind.CONTEXT);
+    }
+
+    /** The javax-to-jakarta profile chosen with --profile; TOMCAT when the bundled tool does not know it. */
+    private EESpecProfiles profile() {
+        try {
+            return EESpecProfiles.valueOf(ctx.options.profile.toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException | NullPointerException e) {
+            return EESpecProfiles.TOMCAT;
+        }
     }
 
     private static String read(ZipFile z, ZipEntry e) throws IOException {

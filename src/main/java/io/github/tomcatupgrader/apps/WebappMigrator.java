@@ -207,7 +207,7 @@ public final class WebappMigrator {
                     legacyUsed |= userApp(a);
                 }
             }
-            removeUnusedStockApps(h, present);
+            removeUnusedStockApps(h, present, targetHome);
         }
         if (legacyUsed) {
             ensureMigrationToolInLib();
@@ -310,19 +310,37 @@ public final class WebappMigrator {
         return s.replace("\r\n", "\n").trim();
     }
 
-    private void removeUnusedStockApps(HostInfo h, Set<String> present) throws IOException {
-        if (ctx.options.includeStockApps || ctx.options.dryRun) {
+    private void removeUnusedStockApps(HostInfo h, Set<String> present, Path targetHome) throws IOException {
+        if (ctx.options.includeStockApps) {
             return;
         }
         for (String n : STOCK_APPS) {
             Path p = h.outAppBase.resolve(n);
-            if (!present.contains(n) && Files.isDirectory(p)) {
-                FileUtil.deleteTree(p);
-                ctx.add(Rules.STOCK_WEBAPP.finding(Severity.INFO).file(FileUtil.rel(outBase, p)).fixed(true)
-                        .message("Did not deploy the bundled '" + n + "' application because the old installation "
-                                + "did not have it (use --include-stock-apps to keep it)").build());
+            if (present.contains(n) || !(ctx.options.dryRun ? bundled(h, n, targetHome) : Files.isDirectory(p))) {
+                continue;
             }
+            if (!ctx.options.dryRun) {
+                FileUtil.deleteTree(p);
+            }
+            ctx.add(Rules.STOCK_WEBAPP.finding(Severity.INFO).file(FileUtil.rel(outBase, p)).fixed(true)
+                    .message("Did not deploy the bundled '" + n + "' application because the old installation "
+                            + "did not have it (use --include-stock-apps to keep it)").build());
         }
+    }
+
+    /**
+     * For a dry run: whether the new installation will bring the bundled application {@code name} into the app base
+     * of {@code h}. It does when the new CATALINA_BASE is the installed distribution: a copy of the target home, or a
+     * downloaded release, which ships all of {@link #STOCK_APPS} in webapps.
+     */
+    private boolean bundled(HostInfo h, String name, Path targetHome) {
+        if (!outBase.equals(ctx.outHome) || !h.outAppBase.startsWith(outBase)) {
+            return false;
+        }
+        if (targetHome != null) {
+            return Files.isDirectory(targetHome.resolve(FileUtil.rel(outBase, h.outAppBase)).resolve(name));
+        }
+        return h.outAppBase.equals(outBase.resolve("webapps"));
     }
 
     private Report.AppSummary summary(AppEntry a, String kind) {
@@ -378,6 +396,8 @@ public final class WebappMigrator {
             if (!ctx.options.dryRun) {
                 copy(a.src, dest);
                 converter.migrateDescriptors(dest, label);
+            } else {
+                converter.planDescriptors(a.src, label, false);
             }
             sum.action = convert ? "copied unchanged (--apps copy): will NOT run on Tomcat " + ctx.targetVersion.line()
                     : "copied (no conversion needed)";
@@ -392,7 +412,7 @@ public final class WebappMigrator {
             }
             legacy = true;
             sum.action = "placed in " + a.host.legacyAppBase + " for conversion at deployment";
-            ctx.add(Rules.APP_CONVERTED.finding(Severity.INFO).file(label).fixed(!ctx.options.dryRun)
+            ctx.add(Rules.APP_CONVERTED.finding(Severity.INFO).file(label).fixed(true)
                     .message("Placed in " + a.host.legacyAppBase + "/; Tomcat converts it to jakarta when deploying "
                             + "(slower first start; tomcat-upgrader still checked it for removed APIs)").build());
         } else {
@@ -400,9 +420,12 @@ public final class WebappMigrator {
                 Files.createDirectories(dest.getParent());
                 converter.convert(a.src, dest);
                 converter.migrateDescriptors(dest, label);
+            } else {
+                converter.planDescriptors(a.src, label, true);
             }
             sum.action = ctx.options.dryRun ? "would be converted to jakarta" : "converted to jakarta";
-            ctx.add(Rules.APP_CONVERTED.finding(Severity.INFO).file(label).fixed(!ctx.options.dryRun)
+            // planned in a dry run: the report lists it with the other automatic changes
+            ctx.add(Rules.APP_CONVERTED.finding(Severity.INFO).file(label).fixed(true)
                     .message((ctx.options.dryRun ? "Would convert " : "Converted ") + a.name + " (javax packages: "
                             + ArchiveScanner.summarize(scan.javaxPackages, 6) + ")").build());
         }
@@ -476,13 +499,17 @@ public final class WebappMigrator {
         }
         String rel = FileUtil.rel(srcConf, a.descriptor);
         Path out = outConf.resolve(rel);
-        if (!ctx.options.dryRun && Files.isRegularFile(out)) {
+        boolean migrated = Files.isRegularFile(out);
+        if (!ctx.options.dryRun && migrated) {
             Files.move(out, out.resolveSibling(FileUtil.fileName(out) + ".disabled"),
                     java.nio.file.StandardCopyOption.REPLACE_EXISTING);
         }
-        ctx.add(Rules.VENDOR_APP.finding(Severity.INFO).file(rel).fixed(!ctx.options.dryRun).message("Context "
-                + "descriptor renamed to " + FileUtil.fileName(out) + ".disabled so that the new Tomcat does not deploy "
-                + "the old application; the OpenText installer writes a new one").build());
+        if (ctx.options.dryRun || migrated) {
+            // a planned change in a dry run, like the other automatic edits
+            ctx.add(Rules.VENDOR_APP.finding(Severity.INFO).file(rel).fixed(true).message("Context descriptor "
+                    + "renamed to " + FileUtil.fileName(out) + ".disabled so that the new Tomcat does not deploy the "
+                    + "old application; the OpenText installer writes a new one").build());
+        }
     }
 
     private Path externalDir() {

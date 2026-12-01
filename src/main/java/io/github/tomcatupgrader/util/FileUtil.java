@@ -134,18 +134,29 @@ public final class FileUtil {
     /** Rejects a destination that aliases, contains or sits inside the input, before the first write. */
     public static void requireSeparatePaths(Path input, Path output) throws IOException {
         Path source = input.toRealPath();
-        Path destination = output.toAbsolutePath().normalize();
-        // The output may not exist yet. Resolve links in its existing parent directories as well.
+        Path resolved = resolveForWriting(output);
+        if (resolved.startsWith(source) || source.startsWith(resolved)
+                || Files.exists(resolved) && Files.isSameFile(source, resolved)) {
+            throw overlap(output, input);
+        }
+    }
+
+    /**
+     * Where a write to {@code path} ends up: the real path of its deepest existing ancestor, links resolved, with the
+     * rest appended. A dangling link counts as missing, since copying replaces the link itself.
+     */
+    static Path resolveForWriting(Path path) throws IOException {
+        Path destination = path.toAbsolutePath().normalize();
         Path existing = destination;
-        while (existing.getParent() != null && Files.notExists(existing, LinkOption.NOFOLLOW_LINKS)) {
+        while (existing.getParent() != null && !Files.exists(existing)) {
             existing = existing.getParent();
         }
-        Path resolved = existing.toRealPath().resolve(existing.relativize(destination));
-        if (resolved.startsWith(source) || source.startsWith(resolved)
-                || (existing.equals(destination) && Files.isSameFile(source, resolved))) {
-            throw new IllegalArgumentException("Output " + output + " overlaps input " + input
-                    + ". Choose a separate output path.");
-        }
+        return existing.toRealPath().resolve(existing.relativize(destination));
+    }
+
+    private static IllegalArgumentException overlap(Path output, Path input) {
+        return new IllegalArgumentException("Output " + output + " overlaps input " + input
+                + ". Choose a separate output path.");
     }
 
     /** Copies a tree, following the top-level link but preserving nested symbolic links as copies of their targets. */
@@ -155,7 +166,9 @@ public final class FileUtil {
         Files.walkFileTree(src, new SimpleFileVisitor<Path>() {
             @Override
             public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) throws IOException {
-                Files.createDirectories(to.resolve(src.relativize(dir).toString()));
+                Path target = to.resolve(src.relativize(dir).toString());
+                insideOutput(target);
+                Files.createDirectories(target);
                 return FileVisitResult.CONTINUE;
             }
 
@@ -163,9 +176,17 @@ public final class FileUtil {
             public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
                 Path dest = to.resolve(src.relativize(file).toString());
                 if (Files.isRegularFile(file)) {
+                    insideOutput(dest);
                     copyFile(file, dest);
                 }
                 return FileVisitResult.CONTINUE;
+            }
+
+            /** A link inside an existing output tree (--force) must not lead back into the input. */
+            private void insideOutput(Path target) throws IOException {
+                if (resolveForWriting(target).startsWith(src)) {
+                    throw overlap(target, from);
+                }
             }
 
             @Override

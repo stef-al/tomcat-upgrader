@@ -372,7 +372,8 @@ public final class ReportWriter {
         sb.append("<div class=\"cards\"><div class=\"card err\"><b>").append(r.openErrors())
                 .append("</b>open errors</div><div class=\"card warn\"><b>").append(r.toReview())
                 .append("</b>to review</div><div class=\"card ok\"><b>").append(r.countFixed())
-                .append("</b>").append(automaticChanges()).append("</div><div class=\"card inf\"><b>")
+                .append("</b>").append(automaticChanges().toLowerCase(java.util.Locale.ROOT))
+                .append("</div><div class=\"card inf\"><b>")
                 .append(r.count(Finding.Severity.INFO, false)).append("</b>info</div></div>");
         sb.append("<table>");
         for (Map.Entry<String, String> e : r.metadata().entrySet()) {

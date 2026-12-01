@@ -117,6 +117,9 @@ public final class Main {
 
     private static int install(Options o) throws IOException {
         o.dryRun = o.dryRun || o.command.equals("analyze");
+        if (o.dryRun && o.verify) {
+            Log.warn("--verify is ignored in a dry run: nothing is written that could be started");
+        }
         if (o.sourceHome == null && o.sourceBase == null) {
             throw new IllegalArgumentException("--source <tomcat directory> is required");
         }
@@ -206,10 +209,10 @@ public final class Main {
         Report report = new Report(o.command, o.dryRun);
         MigrationContext ctx = standaloneContext(o, report, "11.0");
         ArtifactTool tool = new ArtifactTool(ctx);
-        if (o.dryRun) {
-            tool.scan(o.jar);
+        if (o.command.equals("scan")) {
+            tool.scanAndPlan(o.jar);
         } else {
-            if (o.output == null) {
+            if (o.output == null && !o.dryRun) {
                 throw new IllegalArgumentException("--out is required for convert");
             }
             tool.convert(o.jar, o.output);

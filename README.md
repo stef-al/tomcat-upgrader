@@ -56,7 +56,8 @@ mvn package         # runs the unit tests, writes target/tomcat-upgrader-1.0.0-a
 ./build.sh [test]   # the same jar without Maven: needs a JDK 11+ and the migration tool jar (see the script)
 ```
 
-The Maven build is reproducible: rebuilding unchanged sources gives a byte-identical `dist/tomcat-upgrader.jar`.
+The Maven build is reproducible: rebuilding unchanged sources with the same JDK gives a byte-identical
+`dist/tomcat-upgrader.jar` (the compressed bytes depend on the zlib the JDK uses, so another JDK build may differ).
 
 The tool runs on Java 11 or newer. The target Tomcat's Java (11 for 10.1, 17 for 11.0) is only needed for
 verification and is given with `--java-home`.
@@ -213,13 +214,15 @@ Reports are written as Markdown, JSON and HTML (`--format`): to `<output>/upgrad
 `container`, to `<output>-upgrade-report/` next to a migrated project for `source`, and to `./tomcat-upgrade-report/`
 (`./tomcat-verify-report/` for `verify`) otherwise. `--report-dir` chooses another directory.
 
-`--dry-run` previews a migration and writes its reports to `./tomcat-upgrade-report/` or `--report-dir`.
-You can omit `--output` for a preview. For source projects, preview uses the built-in engine. OpenRewrite
-and `--run-build` require a working copy or an explicit in-place migration.
+`--dry-run` previews a migration and writes only its reports, to `./tomcat-upgrade-report/` or `--report-dir`:
+nothing is copied, converted or downloaded, and `--output` may be omitted. The preview lists the findings the
+migration would report, with its edits under **Planned automatic changes** (`analyze` is `migrate --dry-run`; `scan`
+also lists the descriptor edits `convert` would make). `--verify` needs a migration. For source projects, preview
+uses the built-in engine. OpenRewrite and `--run-build` require a working copy or an explicit in-place migration.
 
 - **Action required**: errors the tool could not fix (removed APIs used by your code, missing classes …);
 - **Review**: behaviour changes and edits worth a look (entries marked "changed" were already edited);
-- **Changed automatically**: everything else the tool edited;
+- **Changed automatically** (**Planned automatic changes** in a dry run): everything else the tool edited;
 - **Information**: context, security fixes gained, behaviour notes.
 
 Exit codes: `0` done, `2` done with open errors, `1` failure, `64` usage error.
@@ -265,8 +268,10 @@ outside the input tree. This also applies with `--force`.
   Kubernetes files, Maven/Gradle/Spring Boot projects, a Spring Boot jar, OpenText applications) and migrates them,
   starting the results on official Apache distributions and probing every test application. It needs `TC9_HOME`,
   `TC101_HOME`, `TC11_HOME` (and `TC9_NEW_HOME`, `TC101_NEW_HOME` for the minor-upgrade scenarios). Set
-  `TC9_JAVA_HOME` if the Java 8 JDK for the Tomcat 9 patch scenario is outside `/usr/lib/jvm/java-8-openjdk-amd64`. Without network
-  access the scripts in [tools/dev](tools/dev/README.md) assemble such distributions.
+  `TC9_JAVA_HOME` if the Java 8 JDK for the Tomcat 9 patch scenario is not in `/usr/lib/jvm/java-8-openjdk-amd64`.
+  Each installation scenario first runs the dry run of its migration and checks that it planned exactly the findings
+  the migration reports. Without network access the scripts in [tools/dev](tools/dev/README.md) assemble such
+  distributions.
 - **With network access** (`E2E_NETWORK=1`): downloads from the Apache mirrors (newest release, archive, cache,
   offline mode, a corrupted cache entry), real Spring Boot 2.7, 3.3 and 4.0 applications built with Maven whose
   embedded Tomcat is replaced from Maven Central and which are then run, the migrated Maven, Gradle and Spring

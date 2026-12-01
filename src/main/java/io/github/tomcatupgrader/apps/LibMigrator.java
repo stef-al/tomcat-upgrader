@@ -85,7 +85,7 @@ public final class LibMigrator {
             if (!ctx.options.dryRun) {
                 converter.convert(real, dest);
             }
-            ctx.add(Rules.LIB_CONVERTED.finding(Severity.WARNING).file(where).fixed(!ctx.options.dryRun)
+            ctx.add(Rules.LIB_CONVERTED.finding(Severity.WARNING).file(where).fixed(true)
                     .message((ctx.options.dryRun ? "Would convert " : "Converted ") + FileUtil.fileName(src)
                             + " from javax to jakarta (uses " + ArchiveScanner.summarize(r.javaxPackages, 4) + ")")
                     .build());
@@ -209,7 +209,7 @@ public final class LibMigrator {
                         migrate(src, dest, label);
                         looseClasses(src, label);
                     }
-                    ctx.add(Rules.LIB_EXTERNAL.finding(Severity.INFO).file("conf/catalina.properties").fixed(!ctx.options.dryRun)
+                    ctx.add(Rules.LIB_EXTERNAL.finding(Severity.INFO).file("conf/catalina.properties").fixed(true)
                             .message((ctx.options.dryRun ? "Would migrate " : "Migrated ") + key + " entry " + raw
                                     + (inHome && !ownsHome ? " into the new CATALINA_BASE (the new CATALINA_HOME is "
                                             + "not written to; change the entry to ${catalina.base}/" + rel + ")"

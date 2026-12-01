@@ -98,8 +98,12 @@ public final class InstallUpgrader {
 
         if (!o.dryRun) {
             prepareTargetHome(dist);
-        } else if (o.targetHome != null) {
-            stockHome = o.targetHome;
+        } else {
+            // plan the libraries the way the migration places them
+            ownsHome = src.layout != Layout.DEBIAN && src.layout != Layout.RPM && !sharedTargetHome();
+            if (o.targetHome != null) {
+                stockHome = o.targetHome;
+            }
         }
         if (stockHome != null) {
             ctx.targetHome = stockHome;
@@ -334,6 +338,11 @@ public final class InstallUpgrader {
         }
     }
 
+    /** A separate CATALINA_BASE given --target-home runs on that installation, which is never written to. */
+    private boolean sharedTargetHome() {
+        return o.targetHome != null && ctx.outHome.equals(o.targetHome.toAbsolutePath().normalize());
+    }
+
     private void prepareTargetHome(Distribution dist) throws IOException {
         TomcatInstallation src = ctx.source;
         boolean windows = src.layout == Layout.WINDOWS;
@@ -351,7 +360,7 @@ public final class InstallUpgrader {
             return;
         }
         Path home = ctx.outHome;
-        if (o.targetHome != null && home.equals(o.targetHome.toAbsolutePath().normalize())) {
+        if (sharedTargetHome()) {
             stockHome = home;
         } else {
             ownsHome = true;
