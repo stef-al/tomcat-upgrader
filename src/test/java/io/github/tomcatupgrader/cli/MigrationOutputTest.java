@@ -226,8 +226,8 @@ class MigrationOutputTest {
         assertEquals(plan, findings());
         assertEquals(List.of(""), snapshot(staging), "nothing is written outside the output");
         assertTrue(Files.readString(output.resolve("conf/server.xml"))
-                .contains("legacyAppBase=\"webapps-javaee-localhost\""));
-        assertTrue(Files.isRegularFile(output.resolve("webapps-javaee-localhost/shop/index.jsp")));
+                .contains("legacyAppBase=\"webapps-javaee-Catalina-localhost\""));
+        assertTrue(Files.isRegularFile(output.resolve("webapps-javaee-Catalina-localhost/shop/index.jsp")));
     }
 
     @Test
@@ -245,8 +245,9 @@ class MigrationOutputTest {
         assertEquals(planned, run(with("migrate", options)));
         assertEquals(plan, findings());
         assertEquals(apps, snapshot(temp.resolve("apps")));
-        assertTrue(Files.readString(output.resolve("conf/server.xml")).contains("appBase=\"appbase-localhost\""));
-        assertEquals("static", Files.readString(output.resolve("appbase-localhost/static/index.html")));
+        assertTrue(Files.readString(output.resolve("conf/server.xml"))
+                .contains("appBase=\"appbase-Catalina-localhost\""));
+        assertEquals("static", Files.readString(output.resolve("appbase-Catalina-localhost/static/index.html")));
     }
 
     @Test
@@ -279,6 +280,97 @@ class MigrationOutputTest {
         } finally {
             Files.setPosixFilePermissions(resources, java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"));
         }
+    }
+
+    /** Two engines, each with a Host named localhost; {@code extra} goes into both Host elements. */
+    private static String twoEngines(String extraA, String extraB) {
+        return "<Server>"
+                + "<Service name=\"A\"><Engine name=\"A\" defaultHost=\"localhost\"><Host name=\"localhost\" "
+                + "appBase=\"webapps-a\" " + extraA + "/></Engine></Service>"
+                + "<Service name=\"B\"><Engine name=\"B\" defaultHost=\"localhost\"><Host name=\"localhost\" "
+                + "appBase=\"webapps-b\" " + extraB + "/></Engine></Service></Server>";
+    }
+
+    @Test
+    void enginesWithTheSameHostNameKeepTheirLegacyApplicationsApart() throws IOException {
+        Path stagingA = Files.createDirectories(temp.resolve("staging-a"));
+        Path stagingB = Files.createDirectories(temp.resolve("staging-b"));
+        Path home = write("tomcat101/bin/catalina.sh", "").getParent().getParent();
+        Path base = write("base/conf/server.xml", twoEngines("legacyAppBase=\"" + stagingA + "\"",
+                "legacyAppBase=\"" + stagingB + "\"")).getParent().getParent();
+        write("staging-a/shop/index.jsp", "<% javax.servlet.http.HttpServletRequest r = request; %>A");
+        write("staging-b/shop/index.jsp", "<% javax.servlet.http.HttpServletRequest r = request; %>B");
+        Path output = temp.resolve("migrated");
+        String[] options = {"--source", home.toString(), "--source-base", base.toString(), "--source-version",
+            "10.1.20", "--target-home", fakeTomcat("tomcat11", "11.0.29").toString(), "--output", output.toString()};
+        int planned = run(with("analyze", options));
+        List<String> plan = findings();
+        assertEquals(planned, run(with("migrate", options)));
+        assertEquals(plan, findings());
+        assertTrue(Files.readString(output.resolve("webapps-javaee-A-localhost/shop/index.jsp")).endsWith("A"));
+        assertTrue(Files.readString(output.resolve("webapps-javaee-B-localhost/shop/index.jsp")).endsWith("B"));
+        String serverXml = Files.readString(output.resolve("conf/server.xml"));
+        assertTrue(serverXml.matches("(?s).*<Engine name=\"A\".*legacyAppBase=\"webapps-javaee-A-localhost\".*"
+                + "<Engine name=\"B\".*legacyAppBase=\"webapps-javaee-B-localhost\".*"), serverXml);
+    }
+
+    @Test
+    void hostsSharingTheDefaultLegacyAppBaseGetTheirOwn() throws IOException {
+        Path base = write("tomcat9/conf/server.xml", twoEngines("", "")).getParent().getParent();
+        write("tomcat9/bin/catalina.sh", "");
+        write("tomcat9/webapps-a/shop/index.jsp", "<% javax.servlet.http.HttpServletRequest r = request; %>A");
+        write("tomcat9/webapps-b/shop/index.jsp", "<% javax.servlet.http.HttpServletRequest r = request; %>B");
+        Path output = temp.resolve("migrated");
+        String[] options = {"--source", base.toString(), "--source-version", "9.0.85", "--target-home",
+            fakeTomcat("tomcat11", "11.0.29").toString(), "--apps", "legacy", "--output", output.toString()};
+        int planned = run(with("analyze", options));
+        List<String> plan = findings();
+        assertEquals(planned, run(with("migrate", options)));
+        assertEquals(plan, findings());
+        assertTrue(Files.readString(output.resolve("webapps-javaee-A-localhost/shop/index.jsp")).endsWith("A"));
+        assertTrue(Files.readString(output.resolve("webapps-javaee-B-localhost/shop/index.jsp")).endsWith("B"));
+        assertFalse(Files.exists(output.resolve("webapps-javaee")));
+        String serverXml = Files.readString(output.resolve("conf/server.xml"));
+        assertTrue(serverXml.contains("legacyAppBase=\"webapps-javaee-A-localhost\"")
+                && serverXml.contains("legacyAppBase=\"webapps-javaee-B-localhost\""), serverXml);
+    }
+
+    @Test
+    void twoApplicationsForOneDestinationAreAnError() throws IOException {
+        Path base = write("tomcat9/conf/server.xml", twoEngines("legacyAppBase=\"shared\"",
+                "legacyAppBase=\"shared\"")).getParent().getParent();
+        write("tomcat9/bin/catalina.sh", "");
+        write("tomcat9/webapps-a/shop/index.jsp", "<% javax.servlet.http.HttpServletRequest r = request; %>A");
+        write("tomcat9/webapps-b/shop/index.jsp", "<% javax.servlet.http.HttpServletRequest r = request; %>B");
+        Path output = temp.resolve("migrated");
+        String[] options = {"--source", base.toString(), "--source-version", "9.0.85", "--target-home",
+            fakeTomcat("tomcat11", "11.0.29").toString(), "--apps", "legacy", "--output", output.toString()};
+        assertEquals(2, run(with("analyze", options)));
+        List<String> plan = findings();
+        assertTrue(plan.contains("A418 ERROR false \"webapps-b/shop\""), plan.toString());
+        assertEquals(2, run(with("migrate", options)));
+        assertEquals(plan, findings());
+        assertTrue(Files.readString(output.resolve("shared/shop/index.jsp")).endsWith("A"), "the first one stays");
+    }
+
+    @Test
+    void vendorPolicyAppliesToTheLegacyAppBase() throws IOException {
+        Path home = write("tomcat101/bin/catalina.sh", "").getParent().getParent();
+        Path base = write("base/conf/server.xml", SERVER_XML).getParent().getParent();
+        javaxApp("base/webapps/otdsws");
+        javaxApp("base/webapps-javaee/otdsws");
+        Path output = temp.resolve("migrated");
+        String[] options = {"--source", home.toString(), "--source-base", base.toString(), "--source-version",
+            "10.1.20", "--target-home", fakeTomcat("tomcat11", "11.0.29").toString(), "--vendor-apps", "skip",
+            "--output", output.toString()};
+        int planned = run(with("analyze", options));
+        List<String> plan = findings();
+        assertEquals(planned, run(with("migrate", options)));
+        assertEquals(plan, findings());
+        assertFalse(Files.exists(output.resolve("webapps-javaee/otdsws")), "skipped like the one in webapps");
+        assertFalse(Files.exists(output.resolve("webapps/otdsws")));
+        assertTrue(Files.readString(temp.resolve("report/migration-report.json"))
+                .contains("\"action\": \"skipped (--vendor-apps skip)\""));
     }
 
     @Test

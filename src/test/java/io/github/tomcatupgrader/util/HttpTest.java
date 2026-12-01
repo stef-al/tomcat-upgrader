@@ -8,14 +8,24 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Proxy;
 import java.net.ProxySelector;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import com.sun.net.httpserver.HttpServer;
 
 class HttpTest {
 
@@ -33,6 +43,54 @@ class HttpTest {
         assertEquals(Proxy.NO_PROXY, ps.select(URI.create("http://localhost:8080/")).get(0));
     }
 
+    /** Serves /f: {@code fails} times 503 with a 230-byte body, then 200 with "ok". */
+    private static HttpServer server(int fails, AtomicInteger calls) throws IOException {
+        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/f", exchange -> {
+            boolean busy = calls.getAndIncrement() < fails;
+            byte[] body = busy ? "x".repeat(230).getBytes(StandardCharsets.US_ASCII)
+                    : "ok".getBytes(StandardCharsets.US_ASCII);
+            if (busy) {
+                exchange.getResponseHeaders().add("Retry-After", "1");
+            }
+            exchange.sendResponseHeaders(busy ? 503 : 200, body.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(body);
+            }
+        });
+        server.start();
+        return server;
+    }
+
+    @Test
+    void aRetriedDownloadHoldsOnlyTheLastResponse(@TempDir Path temp) throws IOException {
+        AtomicInteger calls = new AtomicInteger();
+        HttpServer server = server(1, calls);
+        try {
+            Path out = Files.write(temp.resolve("f"), new byte[500]);
+            Http.getFile("http://127.0.0.1:" + server.getAddress().getPort() + "/f", out, Duration.ofSeconds(20));
+            assertEquals(2, calls.get());
+            assertEquals("ok", Files.readString(out));
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void aDownloadThatKeepsFailingLeavesNoFile(@TempDir Path temp) throws IOException {
+        AtomicInteger calls = new AtomicInteger();
+        HttpServer server = server(3, calls);
+        try {
+            Path out = temp.resolve("f");
+            assertThrows(IOException.class, () -> Http.getFile("http://127.0.0.1:" + server.getAddress().getPort()
+                    + "/f", out, Duration.ofSeconds(20)));
+            assertEquals(3, calls.get());
+            assertFalse(Files.exists(out));
+        } finally {
+            server.stop(0);
+        }
+    }
+
     @Test
     void busyServersAreAskedAgainAfterAPause() {
         assertEquals(2, Http.retryAfter(null, 1));
@@ -47,6 +105,8 @@ class HttpTest {
     void lowerCaseVariablesAndDefaults() {
         ProxySelector ps = Http.fromEnvironment(Map.of("https_proxy", "proxy:8080"));
         assertNotNull(ps);
+        assertEquals(Proxy.NO_PROXY, ps.select(URI.create("http://127.0.0.1:8080/")).get(0), "loopback is never proxied");
+        assertEquals(Proxy.NO_PROXY, ps.select(URI.create("http://[::1]:8080/")).get(0));
         assertEquals(8080, ((InetSocketAddress) ps.select(URI.create("https://a.b/")).get(0).address()).getPort());
         assertNull(Http.fromEnvironment(Map.of()));
         assertNull(Http.fromEnvironment(Map.of("HTTPS_PROXY", "socks5://proxy:1080")));

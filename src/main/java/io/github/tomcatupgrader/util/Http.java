@@ -15,6 +15,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
@@ -80,9 +81,15 @@ public final class Http {
         return new Text(r.body(), r.uri());
     }
 
-    /** GET {@code url} into {@code out}; any status other than 200 is an IOException and leaves no file. */
+    /**
+     * GET {@code url} into {@code out}, replacing what it held; any status other than 200 is an IOException and leaves
+     * no file. Only a 200 response is written, so a busy server's answer before a retry does not end up in the file.
+     */
     public static void getFile(String url, Path out, Duration timeout) throws IOException {
-        HttpResponse<Path> r = send(url, timeout, HttpResponse.BodyHandlers.ofFile(out));
+        HttpResponse<Path> r = send(url, timeout, info -> info.statusCode() == 200
+                ? HttpResponse.BodySubscribers.ofFile(out, StandardOpenOption.CREATE, StandardOpenOption.WRITE,
+                        StandardOpenOption.TRUNCATE_EXISTING)
+                : HttpResponse.BodySubscribers.replacing(out));
         if (r.statusCode() != 200) {
             Files.deleteIfExists(out);
             throw new IOException("HTTP " + r.statusCode() + " for " + url);
@@ -242,6 +249,10 @@ public final class Http {
         String h = host.toLowerCase(Locale.ROOT);
         if (h.startsWith("[") && h.endsWith("]")) {
             h = h.substring(1, h.length() - 1);
+        }
+        // this machine is never reached through a proxy, as with Java's own default for http.nonProxyHosts
+        if (h.equals("localhost") || h.startsWith("127.") || h.equals("::1") || h.equals("0:0:0:0:0:0:0:1")) {
+            return true;
         }
         for (String e : noProxy) {
             if (e.equals("*") || e.equals(h)) {

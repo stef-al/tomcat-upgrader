@@ -283,9 +283,9 @@ PY
     check "old legacy app base unchanged" [ "$(tree_sum "$STAGING")" = "$STAGING_SUM" ]
     check "shared CATALINA_HOME unchanged" [ "$(tree_sum "$TC11_HOME")" = "$HOME_SUM" ]
     check "Host legacyAppBase moved into the new base" has "$O/conf/server.xml" \
-        'legacyAppBase="webapps-javaee-localhost"'
-    check "legacy application carried over" exists "$O/webapps-javaee-localhost/legacy-shop.war"
-    check "carried-over descriptors migrated" zip_lacks_active "$O/webapps-javaee-localhost/legacy-shop.war" \
+        'legacyAppBase="webapps-javaee-Catalina-localhost"'
+    check "legacy application carried over" exists "$O/webapps-javaee-Catalina-localhost/legacy-shop.war"
+    check "carried-over descriptors migrated" zip_lacks_active "$O/webapps-javaee-Catalina-localhost/legacy-shop.war" \
         "META-INF/context.xml" "LegacyCookieProcessor"
     check "GET /legacy-shop/hello -> 200 (converted by Tomcat 11 at deployment)" has "$R" \
         "GET /legacy-shop/hello -> HTTP 200"
@@ -389,7 +389,8 @@ if want source; then
         echo "greeting=hello" > "$U/project/src/main/resources/app.properties"
         [ -n "$AS" ] && chown -R nobody "$U"
         chmod 000 "$U/project/src/main/resources"
-        $AS "$TCU" source --project "$U/project" --output "$U/out" --target 11.0 > "$OUT/$CURRENT-unreadable.log" 2>&1
+        # $TCU may be a command with arguments ("java -jar ..."), like everywhere in this script
+        $AS $TCU source --project "$U/project" --output "$U/out" --target 11.0 > "$OUT/$CURRENT-unreadable.log" 2>&1
         UNREADABLE_RC=$?
         chmod 700 "$U/project/src/main/resources"
         check "an unreadable project directory fails the migration (exit code $UNREADABLE_RC, expected 1)" \
@@ -479,11 +480,17 @@ if want opentext; then
         rm -rf "$G"
         mkdir -p "$G"
         U=https://repo.maven.apache.org/maven2/com/opentext/otag/tomcat/otag-tomcat-listener/16.3.0
-        if curl -fsS -o "$G/otag-tomcat-listener-16.3.0.jar" "$U/otag-tomcat-listener-16.3.0.jar" \
-            && [ "$(sha1sum "$G/otag-tomcat-listener-16.3.0.jar" | cut -d' ' -f1)" = "$(curl -fsS \
-                "$U/otag-tomcat-listener-16.3.0.jar.sha1" | cut -c1-40)" ]; then
-            OTAG="$G/otag-tomcat-listener-16.3.0.jar"
-        fi
+        # Maven Central may limit the request rate: try again after a pause
+        for _ in 1 2 3; do
+            if curl -fsS -o "$G/otag-tomcat-listener-16.3.0.jar" "$U/otag-tomcat-listener-16.3.0.jar" \
+                && [ "$(sha1sum "$G/otag-tomcat-listener-16.3.0.jar" | cut -d' ' -f1)" = "$(curl -fsS \
+                    "$U/otag-tomcat-listener-16.3.0.jar.sha1" | cut -c1-40)" ]; then
+                OTAG="$G/otag-tomcat-listener-16.3.0.jar"
+                break
+            fi
+            sleep 5
+        done
+        [ -n "$OTAG" ] || echo "  skip  OpenText listener checks: the listener could not be downloaded from Maven Central"
     fi
     "$HERE/make-opentext-fixtures.sh" "$FX/opentext" "$TC9_HOME" "$OTAG" >> "$WORK/fixtures.log" 2>&1 \
         || { echo "OpenText fixture build failed, see $WORK/fixtures.log" >&2; exit 1; }

@@ -52,6 +52,12 @@ public final class WebappMigrator {
         public Path srcLegacyAppBase;
         public Path outLegacyAppBase;
         public Path srcXmlBase;
+        /** Engine and host, for directory names: host names are unique within an engine only. */
+        String id;
+        /** The legacy app base was not configured, so Tomcat uses webapps-javaee. */
+        boolean defaultLegacyAppBase;
+        /** The new Host gets legacyAppBase set once an application is placed there. */
+        boolean setLegacyAppBase;
     }
 
     /** A deployable application. */
@@ -74,6 +80,8 @@ public final class WebappMigrator {
     private final Path outBase;
     private final Path outConf;
     private final Map<Path, Map<String, String>> pendingXmlPatches = new LinkedHashMap<>();
+    /** Where applications were written, and from where: two different ones must not share a destination. */
+    private final Map<Path, Path> destinations = new java.util.HashMap<>();
 
     public WebappMigrator(MigrationContext ctx, Path srcBase, Path srcConf, Path outBase, Path outConf) {
         this.ctx = ctx;
@@ -98,24 +106,41 @@ public final class WebappMigrator {
                 hi.appBase = ctx.resolve(h.attr("appBase", "webapps"));
                 Path ab = Paths.get(hi.appBase);
                 hi.srcAppBase = ab.isAbsolute() ? ab : srcBase.resolve(hi.appBase).normalize();
-                hi.outAppBase = outBase.resolve(outside(ab) ? "appbase-" + hi.name : hi.appBase).normalize();
+                hi.outAppBase = outBase.resolve(hi.appBase).normalize();
                 String xmlBase = h.attr("xmlBase");
                 hi.srcXmlBase = xmlBase != null ? srcBase.resolve(ctx.resolve(xmlBase))
                         : srcConf.resolve(hi.engine).resolve(hi.name);
+                String id = dirName(hi.engine) + "-" + dirName(hi.name);
+                hi.id = id;
                 if (outside(ab)) {
-                    relocate(hi, "appBase", hi.appBase, "appbase-" + hi.name, hi.outAppBase, "migrated applications");
+                    hi.outAppBase = outBase.resolve("appbase-" + id);
+                    relocate(hi, "appBase", hi.appBase, "appbase-" + id, hi.outAppBase, "migrated applications");
                 }
                 // Tomcat 10 and later deploy javax applications from here, converting them first
+                hi.defaultLegacyAppBase = h.attr("legacyAppBase") == null;
                 String legacy = ctx.resolve(h.attr("legacyAppBase", "webapps-javaee"));
                 Path lb = Paths.get(legacy);
                 hi.srcLegacyAppBase = lb.isAbsolute() ? lb : srcBase.resolve(legacy).normalize();
-                hi.legacyAppBase = outside(lb) ? "webapps-javaee-" + hi.name : legacy;
+                hi.legacyAppBase = outside(lb) ? "webapps-javaee-" + id : legacy;
                 hi.outLegacyAppBase = outBase.resolve(hi.legacyAppBase).normalize();
                 if (outside(lb)) {
                     relocate(hi, "legacyAppBase", legacy, hi.legacyAppBase, hi.outLegacyAppBase,
                             "applications for conversion at deployment");
                 }
                 out.add(hi);
+            }
+        }
+        // Hosts that share the default legacy app base would each deploy the applications placed there for the
+        // others: each gets its own.
+        Map<Path, Integer> sharing = new java.util.HashMap<>();
+        for (HostInfo hi : out) {
+            sharing.merge(hi.outLegacyAppBase, 1, Integer::sum);
+        }
+        for (HostInfo hi : out) {
+            if (hi.defaultLegacyAppBase && sharing.get(hi.outLegacyAppBase) > 1) {
+                hi.legacyAppBase = "webapps-javaee-" + hi.id;
+                hi.outLegacyAppBase = outBase.resolve(hi.legacyAppBase);
+                hi.setLegacyAppBase = true;
             }
         }
         return out;
@@ -129,10 +154,42 @@ public final class WebappMigrator {
     /** Points the attribute of the new Host to a directory of the new CATALINA_BASE instead of one outside it. */
     private void relocate(HostInfo hi, String attribute, String old, String relocated, Path out, String what) {
         ctx.add(Rules.APP_EXTERNAL.finding(Severity.WARNING).file("conf/server.xml").message("Host " + hi.name
-                + " uses " + attribute + " " + old + " outside CATALINA_BASE; " + what + " are written to " + out
-                + " and the Host " + attribute + " becomes " + relocated).build());
+                + " of Engine " + hi.engine + " uses " + attribute + " " + old + " outside CATALINA_BASE; " + what
+                + " are written to " + out + " and the Host " + attribute + " becomes " + relocated).build());
         pendingXmlPatches.computeIfAbsent(outConf.resolve("server.xml"), k -> new LinkedHashMap<>())
-                .put("Host[name=" + hi.name + "]@" + attribute, relocated);
+                .put("Engine[name=" + hi.engine + "]/Host[name=" + hi.name + "]@" + attribute, relocated);
+    }
+
+    /** Before the first application goes to the legacy app base of {@code h}: makes the new Host use it. */
+    private void useLegacyAppBase(HostInfo h) {
+        if (h.setLegacyAppBase) {
+            pendingXmlPatches.computeIfAbsent(outConf.resolve("server.xml"), k -> new LinkedHashMap<>())
+                    .put("Engine[name=" + h.engine + "]/Host[name=" + h.name + "]@legacyAppBase", h.legacyAppBase);
+        }
+    }
+
+    /** A directory name made of an engine or host name. */
+    private static String dirName(String name) {
+        return name.replaceAll("[^A-Za-z0-9._-]", "_");
+    }
+
+    /**
+     * Records that {@code src} is written to {@code dest}. Returns false, with an error, when another application
+     * already went there: two hosts whose app bases map to one directory, or two external applications of the same
+     * name.
+     */
+    private boolean claim(Path dest, Path src, String label, Report.AppSummary sum) {
+        Path key = dest.toAbsolutePath().normalize();
+        Path first = destinations.putIfAbsent(key, src);
+        if (first == null || first.equals(src)) {
+            return true;
+        }
+        ctx.add(Rules.APP_DESTINATION.finding(Severity.ERROR).file(label).message("Not migrated: " + key
+                + " already holds " + first + "; give the hosts separate app bases or rename one of the applications")
+                .build());
+        sum.action = "not migrated: its destination holds another application";
+        ctx.report.addApp(sum);
+        return false;
     }
 
     public List<AppEntry> apps(HostInfo h) throws IOException {
@@ -401,6 +458,12 @@ public final class WebappMigrator {
             }
             mode = vendorMode;
         }
+        Path legacyDir = a.host.outLegacyAppBase.resolve(FileUtil.fileName(a.src));
+        boolean placed = mode != Options.AppsMode.SKIP && !(a.external && !convert);
+        boolean toLegacy = placed && mode == Options.AppsMode.LEGACY && !a.external && convert;
+        if (placed && !claim(toLegacy ? legacyDir : dest, a.src, label, sum)) {
+            return false;
+        }
         if (mode == Options.AppsMode.SKIP) {
             sum.action = "skipped (--apps skip)";
         } else if (a.external && !convert) {
@@ -425,7 +488,7 @@ public final class WebappMigrator {
                         + "and was copied unchanged; it cannot run on Tomcat " + ctx.targetVersion.line()).build());
             }
         } else if (mode == Options.AppsMode.LEGACY && !a.external) {
-            Path legacyDir = a.host.outLegacyAppBase.resolve(FileUtil.fileName(a.src));
+            useLegacyAppBase(a.host);
             // Tomcat converts only the namespace when it deploys the application: Tomcat's own changes (a removed
             // cookie processor in META-INF/context.xml, removed filters in WEB-INF/web.xml) are made here
             if (!ctx.options.dryRun) {
@@ -567,12 +630,27 @@ public final class WebappMigrator {
             ArchiveScanner.Result scan = new ArchiveScanner(Namespaces.profile(ctx.options.profile)).scan(p);
             analyzer.analyze(scan, label, false, sum);
             Options.AppsMode mode = ctx.options.appsMode;
+            OpenText.Detection vendor = OpenText.detectApp(a.name, p, scan);
+            if (vendor != null) {
+                // the same vendor policy as for applications in the app base
+                AppAnalyzer.Namespace ns = AppAnalyzer.namespace(scan);
+                mode = vendorApp(a, vendor, ns == AppAnalyzer.Namespace.JAVAX || ns == AppAnalyzer.Namespace.MIXED,
+                        label, sum);
+                if (mode == null) {
+                    ctx.report.addApp(sum);
+                    continue;
+                }
+            }
             if (mode == Options.AppsMode.SKIP) {
                 sum.action = "skipped (--apps skip)";
                 ctx.report.addApp(sum);
                 continue;
             }
             Path dest = h.outLegacyAppBase.resolve(fn);
+            if (!claim(dest, p, label, sum)) {
+                continue;
+            }
+            useLegacyAppBase(h);
             boolean descriptors = mode != Options.AppsMode.COPY;
             if (!ctx.options.dryRun) {
                 copy(p, dest);
@@ -656,7 +734,34 @@ public final class WebappMigrator {
                         + "in the legacy app base").build());
     }
 
-    /** Applies attribute changes to output XML files: key "Element[name=x]@attr" or "Element@attr". */
+    /**
+     * Whether {@code e} is the last step of {@code path} ("Element" or "Element[name=x]"), inside elements that match
+     * the steps before it ("Engine[name=a]/Host[name=b]"). A missing name counts as Tomcat's default.
+     */
+    private static boolean selects(XmlElement e, String[] path) {
+        XmlElement at = e;
+        for (int i = path.length - 1; i >= 0; i--) {
+            String step = path[i];
+            String el = step.contains("[") ? step.substring(0, step.indexOf('[')) : step;
+            String name = step.contains("[name=") ? step.substring(step.indexOf("[name=") + 6, step.length() - 1)
+                    : null;
+            if (i < path.length - 1) {
+                // the nearest enclosing element of that kind
+                at = at.parent();
+                while (at != null && !at.is(el)) {
+                    at = at.parent();
+                }
+            }
+            String fallback = el.equals("Engine") ? "Catalina" : el.equals("Host") ? "localhost" : null;
+            if (at == null || !at.is(el) || name != null && !name.equals(at.attr("name", fallback))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Applies attribute changes to output XML files: key "Element[name=x]@attr" or "Element@attr", or a path
+     *  of such steps ("Engine[name=a]/Host[name=b]@attr"). */
     private void applyXmlPatches() throws IOException {
         if (ctx.options.dryRun) {
             return;
@@ -668,13 +773,10 @@ public final class WebappMigrator {
             FileUtil.Text t = FileUtil.readText(f.getKey());
             XmlDocument d = XmlDocument.parse(t.content);
             for (Map.Entry<String, String> p : f.getValue().entrySet()) {
-                String sel = p.getKey().substring(0, p.getKey().indexOf('@'));
+                String[] path = p.getKey().substring(0, p.getKey().indexOf('@')).split("/");
                 String attr = p.getKey().substring(p.getKey().indexOf('@') + 1);
-                String el = sel.contains("[") ? sel.substring(0, sel.indexOf('[')) : sel;
-                String nameFilter = sel.contains("[name=") ? sel.substring(sel.indexOf("[name=") + 6, sel.length() - 1)
-                        : null;
                 for (XmlElement e : d.allElements()) {
-                    if (e.is(el) && (nameFilter == null || nameFilter.equals(e.attr("name")))) {
+                    if (selects(e, path)) {
                         d.setAttr(e, attr, p.getValue());
                     }
                 }

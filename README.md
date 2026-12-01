@@ -137,7 +137,10 @@ namespace, so the tool still migrates the descriptors inside the applications, a
 base are carried over to the new one the same way.
 
 An `appBase` or `legacyAppBase` outside CATALINA_BASE (absolute, or reaching out with `..`) is not written to: the
-applications go to `appbase-<host>` or `webapps-javaee-<host>` in the new CATALINA_BASE, and the Host points there.
+applications go to `appbase-<engine>-<host>` or `webapps-javaee-<engine>-<host>` in the new CATALINA_BASE, and the Host
+points there. Hosts that would share the default `webapps-javaee` get one each, so that no Host deploys the
+applications of another. Two applications that would still land in the same place are an error, and only the first one
+is migrated.
 
 A target CATALINA_HOME that serves a separate CATALINA_BASE (`--target-home` with `--source-base`), and a packaged one,
 is never written to: what would go there (jars and `setenv` scripts of the old CATALINA_HOME, the migration tool) goes

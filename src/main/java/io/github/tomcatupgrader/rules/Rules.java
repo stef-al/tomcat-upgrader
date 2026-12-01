@@ -272,6 +272,9 @@ public final class Rules {
             Category.APPLICATION, null, "Classes compiled for a newer Java than the target runtime cannot load.");
     public static final Rule APP_MIXED = new Rule("A417", "Mixed javax/jakarta application", Category.APPLICATION,
             null, "The application references both namespaces.");
+    public static final Rule APP_DESTINATION = new Rule("A418", "Applications share a destination",
+            Category.APPLICATION, null, "Two applications of the old installation would be written to the same "
+                    + "place; only the first one is migrated.");
     public static final Rule APP_SUMMARY = new Rule("A400", "Application analysis", Category.APPLICATION, null,
             "Inventory of deployed web applications.");
 

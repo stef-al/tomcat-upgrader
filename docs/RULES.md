@@ -19,6 +19,7 @@ Every finding in a report names one of these rules. "In effect from" lists the f
 | A415 | Application outside the installation | depends | application | docBase points outside appBase; the converted copy is written separately. |
 | A416 | Class files need a newer Java | depends | application | Classes compiled for a newer Java than the target runtime cannot load. |
 | A417 | Mixed javax/jakarta application | depends | application | The application references both namespaces. |
+| A418 | Applications share a destination | depends | application | Two applications of the old installation would be written to the same place; only the first one is migrated. |
 | C101 | APR/native connectors removed | 10.1.0-M5 | config | Http11AprProtocol and AjpAprProtocol were removed; NIO is used instead. OpenSSL can still be used through the AprLifecycleListener. [1](https://tomcat.apache.org/migration-10.1.html) [2](https://tomcat.apache.org/tomcat-10.1-doc/changelog.html) |
 | C102 | AprLifecycleListener useAprConnector removed | 10.0.0-M5 | config | The useAprConnector flag was removed. [1](https://tomcat.apache.org/tomcat-10.0-doc/changelog.html) |
 | C103 | Connector-level SSL attributes removed | 10.1.0-M1 | config | SSL settings on the Connector element (keystoreFile, keystorePass, ciphers, SSLCertificateFile, ...) are no longer supported and must be nested SSLHostConfig/Certificate elements. [1](https://tomcat.apache.org/tomcat-11.0-doc/config/http.html) |
