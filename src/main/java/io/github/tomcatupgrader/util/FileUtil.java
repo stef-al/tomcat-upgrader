@@ -122,14 +122,35 @@ public final class FileUtil {
     }
 
     public static void copyFile(Path from, Path to) throws IOException {
+        if (Files.exists(to, LinkOption.NOFOLLOW_LINKS)) {
+            requireSeparatePaths(from, to);
+        }
         if (to.getParent() != null) {
             Files.createDirectories(to.getParent());
         }
         Files.copy(from, to, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.COPY_ATTRIBUTES);
     }
 
+    /** Rejects a destination that aliases, contains or sits inside the input, before the first write. */
+    public static void requireSeparatePaths(Path input, Path output) throws IOException {
+        Path source = input.toRealPath();
+        Path destination = output.toAbsolutePath().normalize();
+        // The output may not exist yet. Resolve links in its existing parent directories as well.
+        Path existing = destination;
+        while (existing.getParent() != null && Files.notExists(existing, LinkOption.NOFOLLOW_LINKS)) {
+            existing = existing.getParent();
+        }
+        Path resolved = existing.toRealPath().resolve(existing.relativize(destination));
+        if (resolved.startsWith(source) || source.startsWith(resolved)
+                || (existing.equals(destination) && Files.isSameFile(source, resolved))) {
+            throw new IllegalArgumentException("Output " + output + " overlaps input " + input
+                    + ". Choose a separate output path.");
+        }
+    }
+
     /** Copies a tree, following the top-level link but preserving nested symbolic links as copies of their targets. */
     public static void copyTree(Path from, Path to) throws IOException {
+        requireSeparatePaths(from, to);
         Path src = from.toRealPath();
         Files.walkFileTree(src, new SimpleFileVisitor<Path>() {
             @Override
@@ -142,7 +163,7 @@ public final class FileUtil {
             public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
                 Path dest = to.resolve(src.relativize(file).toString());
                 if (Files.isRegularFile(file)) {
-                    Files.copy(file, dest, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.COPY_ATTRIBUTES);
+                    copyFile(file, dest);
                 }
                 return FileVisitResult.CONTINUE;
             }

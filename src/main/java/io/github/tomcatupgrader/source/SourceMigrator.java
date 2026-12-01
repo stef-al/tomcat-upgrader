@@ -5,7 +5,6 @@ import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
-import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.List;
@@ -37,21 +36,32 @@ public final class SourceMigrator {
         if (!Files.isDirectory(project)) {
             throw new IOException("Project directory not found: " + project);
         }
+        project = project.toRealPath();
+        if (o.inPlace && o.output != null) {
+            throw new IllegalArgumentException("Choose either --in-place or --output for the migrated project");
+        }
+        if (o.dryRun && (o.runBuild || o.engine == Options.Engine.OPENREWRITE)) {
+            throw new IllegalArgumentException("--dry-run previews the built-in engine. Run builds and OpenRewrite "
+                    + "on a migrated copy with --output.");
+        }
         Path work;
-        if (o.inPlace) {
+        if (o.inPlace || o.dryRun) {
             work = project;
         } else {
             if (o.output == null) {
                 throw new IllegalArgumentException("--output (a copy is migrated) or --in-place is required");
             }
             work = o.output.toAbsolutePath().normalize();
+            FileUtil.requireSeparatePaths(project, work);
             if (Files.exists(work) && !FileUtil.list(work).isEmpty() && !o.force) {
                 throw new IOException("Output " + work + " is not empty (use --force)");
             }
             copyProject(project, work);
         }
         ctx.report.meta("Project", project);
-        ctx.report.meta("Migrated copy", work);
+        if (!o.dryRun) {
+            ctx.report.meta("Migrated copy", work);
+        }
         List<Path> poms = find(work, "pom.xml");
         List<Path> gradle = new ArrayList<>(find(work, "build.gradle"));
         gradle.addAll(find(work, "build.gradle.kts"));
@@ -84,8 +94,7 @@ public final class SourceMigrator {
 
             @Override
             public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
-                Files.copy(file, to.resolve(from.relativize(file).toString()), StandardCopyOption.REPLACE_EXISTING,
-                        StandardCopyOption.COPY_ATTRIBUTES);
+                FileUtil.copyFile(file, to.resolve(from.relativize(file).toString()));
                 return FileVisitResult.CONTINUE;
             }
         });
@@ -133,7 +142,7 @@ public final class SourceMigrator {
             FileUtil.Text t = FileUtil.readText(p);
             PomMigrator pm = new PomMigrator(ctx);
             String out = pm.migrate(t.content, FileUtil.rel(work, p));
-            if (!out.equals(t.content)) {
+            if (!ctx.options.dryRun && !out.equals(t.content)) {
                 FileUtil.write(p, t, out);
                 ctx.report.fileWritten(p.toString());
             }
@@ -141,7 +150,7 @@ public final class SourceMigrator {
         for (Path g : gradle) {
             FileUtil.Text t = FileUtil.readText(g);
             String out = new GradleMigrator(ctx).migrate(t.content, FileUtil.rel(work, g));
-            if (!out.equals(t.content)) {
+            if (!ctx.options.dryRun && !out.equals(t.content)) {
                 FileUtil.write(g, t, out);
                 ctx.report.fileWritten(g.toString());
             }

@@ -56,7 +56,9 @@ public final class ConfMigrator {
      * @param outConf     where migrated files go
      */
     public void migrate(Path srcConf, Path stockTarget, Path outConf) throws IOException {
-        Files.createDirectories(outConf);
+        if (!ctx.options.dryRun) {
+            Files.createDirectories(outConf);
+        }
         String tv = ctx.targetVersion.toString();
         // catalina.properties first: it may define system properties that become attributes elsewhere
         Path cp = srcConf.resolve("catalina.properties");

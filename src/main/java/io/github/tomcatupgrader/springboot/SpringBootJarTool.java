@@ -131,9 +131,11 @@ public final class SpringBootJarTool {
         }
         if (out == null || ctx.options.dryRun) {
             ctx.add(Rules.APP_SPRING_BOOT.finding(Severity.INFO).file(label).message("Embedded Tomcat " + embedded
-                    + " can be patched to " + target + " (same line); pass --output to write a patched copy").build());
+                    + " can be patched to " + target + " (same line)."
+                    + (ctx.options.dryRun ? "" : " Pass --output to write a patched copy.")).build());
             return;
         }
+        FileUtil.requireSeparatePaths(jar, out);
         Map<String, byte[]> replacements = new LinkedHashMap<>();
         List<String> renamed = new ArrayList<>();
         for (Map.Entry<String, String> e : info.embedJars.entrySet()) {

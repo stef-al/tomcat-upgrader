@@ -6,6 +6,7 @@
 # Environment:
 #   TC9_HOME     stock Apache Tomcat 9.0.x distribution (required)
 #   TC101_HOME   stock Apache Tomcat 10.1.x distribution (required)
+#   TC9_JAVA_HOME  Java 8 JDK used by the Tomcat 9 patch-upgrade fixture (default: /usr/lib/jvm/java-8-openjdk-amd64)
 #   JARS_DIR     directory with third-party jars (default /usr/share/java): taglibs-standard-impl*.jar,
 #                taglibs-standard-spec*.jar, hsqldb*.jar, servlet-api-4.0.1.jar, commons-lang3*.jar
 #   JAVA_HOME    JDK 11+ used to compile the fixtures (default: javac on the PATH)
@@ -145,9 +146,16 @@ build_tc9_instance() { # dir
     chmod +x "$A/bin/setenv.sh"
     make_tls "$A/conf/tls"
 
-    python3 -I - "$A/conf" <<'PY'
-import re, sys
+    python3 -I - "$A/conf" "${TC9_JAVA_HOME:-}" <<'PY'
+import re, shlex, sys
+from pathlib import Path
 conf = sys.argv[1]
+if sys.argv[2]:
+    script = Path(conf).parent / "bin/setenv.sh"
+    text = script.read_text(encoding="utf-8")
+    text = re.sub(r"(?m)^JAVA_HOME=.*$", lambda _: "JAVA_HOME=" + shlex.quote(sys.argv[2]), text, count=1)
+    script.write_text(text, encoding="utf-8")
+
 def edit(name, fn):
     p = f"{conf}/{name}"
     with open(p, encoding="utf-8", newline="") as f:

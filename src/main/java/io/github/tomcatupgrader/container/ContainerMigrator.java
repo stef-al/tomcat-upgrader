@@ -36,7 +36,7 @@ public final class ContainerMigrator {
             Pattern.CASE_INSENSITIVE);
     private static final Pattern ARG = Pattern.compile("^\\s*ARG\\s+(\\w+)=(\\S+)\\s*$", Pattern.CASE_INSENSITIVE);
     private static final Pattern ENV = Pattern.compile("^(\\s*ENV\\s+)(.*)$", Pattern.CASE_INSENSITIVE);
-    private static final Pattern COPY = Pattern.compile("^\\s*(?:COPY|ADD)\\s+(?:--\\S+\\s+)*(.+)$",
+    private static final Pattern COPY = Pattern.compile("^\\s*(?:COPY|ADD)\\s+((?:--\\S+\\s+)*)(.+)$",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern TOMCAT_HOME = Pattern.compile("^(?:/usr/local/tomcat|\\$\\{?CATALINA_HOME\\}?)/?(.*)$");
     private static final Pattern YAML_IMAGE = Pattern.compile("^(\\s*-?\\s*image:\\s*[\"']?)([^\\s\"']+)([\"']?.*)$");
@@ -63,6 +63,7 @@ public final class ContainerMigrator {
     public void dockerfile(Path dockerfile, Path context, Path out) throws IOException {
         Path ctxDir = context != null ? context : dockerfile.toAbsolutePath().getParent();
         if (!ctx.options.dryRun) {
+            FileUtil.requireSeparatePaths(dockerfile, out);
             FileUtil.copyTree(ctxDir, out);
         }
         String rel = FileUtil.rel(ctxDir, dockerfile);
@@ -121,8 +122,8 @@ public final class ContainerMigrator {
                 line = em.group(1) + envInstruction(em.group(2), rel, i + 1);
             }
             Matcher cm = COPY.matcher(line);
-            if (cm.matches() && !ctx.options.dryRun) {
-                copied(cm.group(1), ctxDir, out, rel, i + 1, sourceVersion);
+            if (cm.matches() && !ctx.options.dryRun && !cm.group(1).contains("--from=")) {
+                copied(cm.group(2), ctxDir, out, rel, i + 1, sourceVersion);
             }
             if (line.matches("(?is)\\s*RUN\\s.*(sed|xmlstarlet|xsltproc).*(server\\.xml|context\\.xml|web\\.xml).*")) {
                 ctx.add(Rules.DOCKER_CUSTOM.finding(Severity.WARNING).file(rel).line(i + 1).message("A RUN step edits "
@@ -263,12 +264,19 @@ public final class ContainerMigrator {
             return;
         }
         String sub = h.group(1);
+        Path root = ctxDir.toAbsolutePath().getRoot();
         for (String src : parts) {
             if (src.startsWith("--") || src.contains("*") || src.startsWith("http")) {
                 continue;
             }
-            Path in = ctxDir.resolve(src);
-            Path o = out.resolve(src);
+            // Docker interprets even a leading slash relative to the build context.
+            Path rooted = root.resolve(src).normalize();
+            if (!rooted.startsWith(root)) {
+                continue;
+            }
+            Path relative = root.relativize(rooted);
+            Path in = ctxDir.resolve(relative);
+            Path o = out.resolve(relative);
             if (!Files.exists(in)) {
                 continue;
             }
@@ -343,10 +351,8 @@ public final class ContainerMigrator {
     }
 
     private void migrateApp(Path in, Path out, String label) throws IOException {
-        Files.deleteIfExists(out);
-        if (Files.isDirectory(out)) {
-            FileUtil.deleteTree(out);
-        }
+        FileUtil.requireSeparatePaths(in, out);
+        FileUtil.deleteTree(out);
         new ArtifactTool(ctx).convert(in, out);
         Log.debug("Converted %s", label);
     }

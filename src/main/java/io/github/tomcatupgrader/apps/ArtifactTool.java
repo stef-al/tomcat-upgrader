@@ -50,10 +50,10 @@ public final class ArtifactTool {
         boolean changed = false;
         if (ctx.toJakarta()) {
             changed = c.convert(in, out);
-        } else if (java.nio.file.Files.isDirectory(in)) {
-            io.github.tomcatupgrader.util.FileUtil.copyTree(in, out);
+        } else if (Files.isDirectory(in)) {
+            FileUtil.copyTree(in, out);
         } else {
-            io.github.tomcatupgrader.util.FileUtil.copyFile(in, out);
+            FileUtil.copyFile(in, out);
         }
         int descriptors = 0;
         if (!FileUtil.fileName(in).endsWith(".jar")) {

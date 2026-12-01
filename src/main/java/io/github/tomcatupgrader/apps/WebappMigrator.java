@@ -272,12 +272,17 @@ public final class WebappMigrator {
             }
         }
         Path srcWeb = a.src.resolve("WEB-INF/web.xml");
-        String stockWebOld = ctx.stock.get(ctx.sourceVersion, "webapps/" + a.name + "/WEB-INF/web.xml");
+        String stockPath = "webapps/" + a.name + "/WEB-INF/web.xml";
+        String stockWebOld = ctx.stock.get(ctx.sourceVersion, stockPath);
         Path outWeb = out.resolve("WEB-INF/web.xml");
-        if (Files.isRegularFile(srcWeb) && stockWebOld != null && Files.isRegularFile(outWeb)) {
+        Path targetApp = ctx.options.dryRun ? stockNew : out;
+        Path targetWeb = targetApp == null ? null : targetApp.resolve("WEB-INF/web.xml");
+        String theirs = targetWeb == null ? ctx.stock.get(ctx.targetVersion, stockPath)
+                : Files.isRegularFile(targetWeb) ? FileUtil.read(targetWeb) : null;
+        if (Files.isRegularFile(srcWeb) && stockWebOld != null && theirs != null) {
             String mine = FileUtil.read(srcWeb);
             if (!norm(mine).equals(norm(stockWebOld))) {
-                String merged = new WebXmlMigrator(ctx).mergeConfWebXml(stockWebOld, mine, FileUtil.read(outWeb),
+                String merged = new WebXmlMigrator(ctx).mergeConfWebXml(stockWebOld, mine, theirs,
                         label + "/WEB-INF/web.xml");
                 if (!ctx.options.dryRun) {
                     FileUtil.write(outWeb, merged);

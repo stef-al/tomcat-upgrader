@@ -10,8 +10,8 @@ depends on them:
 
 It works on the whole stack: the Tomcat installation with its configuration and customizations, deployed
 applications and server libraries, application source code (Maven, Gradle, Spring Boot), Spring Boot executable jars
-and container images. It never changes what it reads: results go to a new directory, together with a report that
-separates what was changed automatically from what needs a person.
+and container images. Migrations write a separate output unless you explicitly choose `source --in-place`.
+The report lists automatic edits and work that needs a person.
 
 ```
 java -jar tomcat-upgrader.jar migrate --source /opt/tomcat9 --output /opt/tomcat11 \
@@ -146,6 +146,7 @@ java -jar tomcat-upgrader.jar convert --in shop.war --out shop-jakarta.war --tar
 ### Source projects: `source`
 
 ```
+java -jar tomcat-upgrader.jar source --project ~/src/shop --dry-run --target 11.0
 java -jar tomcat-upgrader.jar source --project ~/src/shop --output ~/src/shop-11 --target 11.0
 java -jar tomcat-upgrader.jar source --project ~/src/orders --in-place --target 11.0 --spring-boot-version 4.0.0
 java -jar tomcat-upgrader.jar source --project ~/src/orders --output ~/src/orders-new --engine openrewrite --run-build
@@ -212,6 +213,10 @@ Reports are written as Markdown, JSON and HTML (`--format`): to `<output>/upgrad
 `container`, to `<output>-upgrade-report/` next to a migrated project for `source`, and to `./tomcat-upgrade-report/`
 (`./tomcat-verify-report/` for `verify`) otherwise. `--report-dir` chooses another directory.
 
+`--dry-run` previews a migration and writes its reports to `./tomcat-upgrade-report/` or `--report-dir`.
+You can omit `--output` for a preview. For source projects, preview uses the built-in engine. OpenRewrite
+and `--run-build` require a working copy or an explicit in-place migration.
+
 - **Action required**: errors the tool could not fix (removed APIs used by your code, missing classes …);
 - **Review**: behaviour changes and edits worth a look (entries marked "changed" were already edited);
 - **Changed automatically**: everything else the tool edited;
@@ -227,6 +232,7 @@ Exit codes: `0` done, `2` done with open errors, `1` failure, `64` usage error.
 | `--source-base DIR` | CATALINA_BASE when separate |
 | `--target VERSION` | `11.0`, `10.1`, `9.0`, an exact version or `patch` |
 | `--output DIR` | where the migrated installation (or project) is written; must be empty (`--force`) |
+| `--dry-run` | preview migration changes and write a report |
 | `--target-home DIR` / `--target-dist FILE` | target distribution to use instead of downloading |
 | `--java-home JDK` | Java the new instance runs on (checks JVM options, used by `--verify`) |
 | `--layout auto\|tarball\|debian\|rpm\|windows\|docker` | override layout detection |
@@ -248,6 +254,9 @@ Exit codes: `0` done, `2` done with open errors, `1` failure, `64` usage error.
 | `--jar FILE`, `--embed-jars-dir DIR` | Spring Boot jars |
 | `--dockerfile FILE`, `--context DIR`, `--k8s FILE\|DIR`, `--docker-java N` | containers |
 
+Choose separate input and output paths. For directory copies, use a sibling directory or another location
+outside the input tree. This also applies with `--force`.
+
 ## Testing
 
 - **Unit tests**: run by `mvn package` (or `./build.sh test`), JUnit 5.
@@ -255,7 +264,8 @@ Exit codes: `0` done, `2` done with open errors, `1` failure, `64` usage error.
   tarball, Tomcat 10.1 with separate base and systemd unit, Debian package layout, Windows service, Docker and
   Kubernetes files, Maven/Gradle/Spring Boot projects, a Spring Boot jar, OpenText applications) and migrates them,
   starting the results on official Apache distributions and probing every test application. It needs `TC9_HOME`,
-  `TC101_HOME`, `TC11_HOME` (and `TC9_NEW_HOME`, `TC101_NEW_HOME` for the minor-upgrade scenarios). Without network
+  `TC101_HOME`, `TC11_HOME` (and `TC9_NEW_HOME`, `TC101_NEW_HOME` for the minor-upgrade scenarios). Set
+  `TC9_JAVA_HOME` if the Java 8 JDK for the Tomcat 9 patch scenario is outside `/usr/lib/jvm/java-8-openjdk-amd64`. Without network
   access the scripts in [tools/dev](tools/dev/README.md) assemble such distributions.
 - **With network access** (`E2E_NETWORK=1`): downloads from the Apache mirrors (newest release, archive, cache,
   offline mode, a corrupted cache entry), real Spring Boot 2.7, 3.3 and 4.0 applications built with Maven whose

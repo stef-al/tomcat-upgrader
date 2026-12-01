@@ -57,6 +57,7 @@ public final class AppConverter {
 
     /** Converts {@code source} (WAR, JAR or directory) to {@code dest}. Returns true if anything changed. */
     public boolean convert(Path source, Path dest) throws IOException {
+        FileUtil.requireSeparatePaths(source, dest);
         Migration m = new Migration();
         m.setSource(source.toFile());
         m.setDestination(dest.toFile());

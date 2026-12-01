@@ -112,7 +112,7 @@ public final class InstallUpgrader {
         Log.step("Migrating configuration (%s)", src.conf);
         new ConfMigrator(ctx, pathMap).migrate(src.conf, stockHome == null ? null : stockHome.resolve("conf"),
                 outConf);
-        report.step("Configuration migrated to " + outConf);
+        report.step(o.dryRun ? "Analyzed configuration in " + src.conf : "Configuration migrated to " + outConf);
 
         Log.step("Migrating libraries");
         LibMigrator libs = new LibMigrator(ctx);
@@ -141,7 +141,7 @@ public final class InstallUpgrader {
                 FileUtil.read(src.conf.resolve("server.xml")), stockHome);
         Path migratedServerXml = outConf.resolve("server.xml");
         new io.github.tomcatupgrader.vendor.OpenTextChecks(ctx).run(migratedEnv, FileUtil.read(
-                Files.isRegularFile(migratedServerXml) ? migratedServerXml : src.conf.resolve("server.xml")),
+                !o.dryRun && Files.isRegularFile(migratedServerXml) ? migratedServerXml : src.conf.resolve("server.xml")),
                 oldServiceName, newServiceName);
 
         if (!o.dryRun) {
@@ -267,13 +267,9 @@ public final class InstallUpgrader {
             throw new IllegalArgumentException("--output is required for migrate");
         }
         outRoot = o.output != null ? o.output.toAbsolutePath().normalize()
-                : Files.createTempDirectory("tomcat-upgrader-analysis-");
-        if (!o.dryRun && Files.isDirectory(outRoot) && !FileUtil.list(outRoot).isEmpty() && !o.force) {
-            throw new IOException("Output directory " + outRoot + " is not empty (use --force to overwrite)");
-        }
-        if (outRoot.startsWith(src.base.toAbsolutePath().normalize())
-                || outRoot.startsWith(src.home.toAbsolutePath().normalize())) {
-            throw new IllegalArgumentException("--output must not be inside the source installation");
+                : src.base.resolveSibling(src.base.getFileName() + "-migrated");
+        if (!o.dryRun) {
+            checkOutputDirectory(outRoot);
         }
         String major = String.valueOf(ctx.targetVersion.major());
         switch (src.layout) {
@@ -307,6 +303,9 @@ public final class InstallUpgrader {
                     ctx.outBase = outRoot;
                     ctx.outHome = o.targetHome != null ? o.targetHome.toAbsolutePath().normalize()
                             : outRoot.resolveSibling(outRoot.getFileName() + "-home");
+                    if (!o.dryRun && o.targetHome == null) {
+                        checkOutputDirectory(ctx.outHome);
+                    }
                 } else {
                     ctx.outHome = outRoot;
                     ctx.outBase = outRoot;
@@ -321,6 +320,18 @@ public final class InstallUpgrader {
         }
         report.meta("New CATALINA_HOME", finalHome);
         report.meta("New CATALINA_BASE", finalBase);
+    }
+
+    private void checkOutputDirectory(Path output) throws IOException {
+        FileUtil.requireSeparatePaths(ctx.source.base, output);
+        FileUtil.requireSeparatePaths(ctx.source.home, output);
+        FileUtil.requireSeparatePaths(ctx.source.conf, output);
+        if (o.targetHome != null) {
+            FileUtil.requireSeparatePaths(o.targetHome, output);
+        }
+        if (!o.force && Files.isDirectory(output) && !FileUtil.list(output).isEmpty()) {
+            throw new IOException("Output directory " + output + " is not empty (use --force to overwrite)");
+        }
     }
 
     private void prepareTargetHome(Distribution dist) throws IOException {
@@ -615,7 +626,7 @@ public final class InstallUpgrader {
                     + "point JAVA_HOME of the new instance to it.");
         }
         if (o.dryRun) {
-            report.nextStep("Run 'tomcat-upgrader migrate' with the same options and --output <dir> to write the "
+            report.nextStep("Run 'tomcat-upgrader migrate' with --output <dir> and omit --dry-run to write the "
                     + "migrated installation.");
             return;
         }

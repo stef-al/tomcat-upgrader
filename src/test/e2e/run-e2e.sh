@@ -8,6 +8,7 @@
 # Environment:
 #   TC9_HOME, TC101_HOME, TC11_HOME   stock Apache Tomcat 9.0.x, 10.1.x and 11.0.x distributions (required)
 #   TC9_NEW_HOME, TC101_NEW_HOME       newer patch releases of 9.0 and 10.1 for the minor-upgrade scenarios (optional)
+#   TC9_JAVA_HOME                     Java 8 JDK for the Tomcat 9 patch verification
 #   TARGET_JAVA                        JDK 17+ home used for the migrated instances (default: JDK 21 in /usr/lib/jvm)
 #   TCU                                command that runs the tool (default: java -jar target/tomcat-upgrader-*-all.jar)
 #   JARS_DIR                           third-party jars for the fixtures (see make-fixtures.sh)
@@ -142,7 +143,8 @@ if want tarball101; then
     check "custom valve converted" has "$R" "Converted custom-valve.jar"
     check "external application relocated" exists "$O/external-apps/external.war"
     check "legacy-shop converted to jakarta" zip_has "$O/webapps/legacy-shop.war" "WEB-INF/web.xml" "web-app"
-    check "manager customization kept" has "$O/webapps/manager/META-INF/context.xml" "10.1.0.0/16"
+    check "manager customization kept" grep -Fq -e '10.1.0.0/16' -e '10\.1\.\d+\.\d+' \
+        "$O/webapps/manager/META-INF/context.xml"
 fi
 
 if want tarball11; then

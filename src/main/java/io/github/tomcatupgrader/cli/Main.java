@@ -116,11 +116,11 @@ public final class Main {
     // ------------------------------------------------------------------ commands
 
     private static int install(Options o) throws IOException {
-        o.dryRun = o.command.equals("analyze");
+        o.dryRun = o.dryRun || o.command.equals("analyze");
         if (o.sourceHome == null && o.sourceBase == null) {
             throw new IllegalArgumentException("--source <tomcat directory> is required");
         }
-        Report report = new Report(o.command);
+        Report report = new Report(o.command, o.dryRun);
         InstallUpgrader up = new InstallUpgrader(o, report);
         up.run();
         Path dir = reportDir(o);
@@ -140,8 +140,8 @@ public final class Main {
     private static int finish(Options o, Report report, Path dir) throws IOException {
         List<Path> files = new ReportWriter(report).write(dir, o.formats);
         Log.info("");
-        Log.info("Result: %d open error(s), %d item(s) to review, %d change(s) made automatically",
-                report.openErrors(), report.toReview(), report.countFixed());
+        Log.info("Result: %d open error(s), %d item(s) to review, %d automatic change(s) %s",
+                report.openErrors(), report.toReview(), report.countFixed(), report.dryRun() ? "planned" : "made");
         for (Finding f : report.findings()) {
             if (f.severity() == Finding.Severity.ERROR && !f.fixed()) {
                 Log.info("  ERROR %s: %s%s", f.ruleId(), f.message(), f.file() != null ? " [" + f.file() + "]" : "");
@@ -173,6 +173,9 @@ public final class Main {
     }
 
     private static int verify(Options o) throws IOException {
+        if (o.dryRun) {
+            throw new IllegalArgumentException("verify starts Tomcat. Use analyze for a read-only installation review.");
+        }
         if (o.sourceHome == null) {
             throw new IllegalArgumentException("--home <CATALINA_HOME> is required");
         }
@@ -199,8 +202,8 @@ public final class Main {
         if (o.jar == null) {
             throw new IllegalArgumentException("--in <war|jar|directory> is required");
         }
-        Report report = new Report(o.command);
-        o.dryRun = o.command.equals("scan");
+        o.dryRun = o.dryRun || o.command.equals("scan");
+        Report report = new Report(o.command, o.dryRun);
         MigrationContext ctx = standaloneContext(o, report, "11.0");
         ArtifactTool tool = new ArtifactTool(ctx);
         if (o.dryRun) {
@@ -218,7 +221,7 @@ public final class Main {
         if (o.project == null) {
             throw new IllegalArgumentException("--project <dir> is required");
         }
-        Report report = new Report("source");
+        Report report = new Report("source", o.dryRun);
         if (!o.profileSet) {
             // Source code moves to Jakarta EE as a whole (validation, persistence, mail ... together with the
             // dependency upgrades), not only the packages Tomcat provides.
@@ -227,7 +230,7 @@ public final class Main {
         MigrationContext ctx = standaloneContext(o, report, "11.0");
         new SourceMigrator(ctx).run();
         // keep the report out of the project tree: next to the output, or in the working directory for --in-place
-        Path dir = o.reportDir != null ? o.reportDir : o.output != null && !o.inPlace
+        Path dir = o.reportDir != null ? o.reportDir : o.output != null && !o.inPlace && !o.dryRun
                 ? o.output.resolveSibling(o.output.getFileName() + "-upgrade-report") : Paths.get("tomcat-upgrade-report");
         return finish(o, report, dir);
     }
@@ -236,7 +239,7 @@ public final class Main {
         if (o.jar == null) {
             throw new IllegalArgumentException("--jar <executable jar/war> is required");
         }
-        Report report = new Report("springboot");
+        Report report = new Report("springboot", o.dryRun);
         MigrationContext ctx = new MigrationContext(o, report);
         // only releases of the embedded line can be swapped in: by default the newest one (resolved by the tool)
         String wanted = o.targetVersion == null ? "patch" : o.targetVersion.trim().toLowerCase(Locale.ROOT);
@@ -257,9 +260,17 @@ public final class Main {
         if (o.output == null && !o.dryRun) {
             throw new IllegalArgumentException("--output is required (or --dry-run)");
         }
-        Report report = new Report("container");
+        Report report = new Report("container", o.dryRun);
         MigrationContext ctx = standaloneContext(o, report, "11.0");
         ContainerMigrator cm = new ContainerMigrator(ctx);
+        if (!o.dryRun) {
+            for (Path input : o.kubernetesPaths) {
+                FileUtil.requireSeparatePaths(input, o.output.resolve("k8s"));
+                if (o.dockerfile != null) {
+                    FileUtil.requireSeparatePaths(input, o.output.resolve("docker"));
+                }
+            }
+        }
         if (o.dockerfile != null) {
             Log.step("Migrating %s", o.dockerfile);
             cm.dockerfile(o.dockerfile, o.dockerContext, o.output != null ? o.output.resolve("docker") : null);
@@ -287,8 +298,7 @@ public final class Main {
                 }
             }
         }
-        return finish(o, report, o.reportDir != null ? o.reportDir
-                : o.output != null ? o.output.resolve("upgrade-report") : Paths.get("tomcat-upgrade-report"));
+        return finish(o, report, reportDir(o));
     }
 
     private static int jvmOptions(Options o, String[] args) {
@@ -552,7 +562,7 @@ public final class Main {
                 "         installation's own line, e.g. 9.0.85 -> 9.0.124)",
                 "",
                 "Installation:",
-                "  analyze  --source DIR [--target 11.0] [--java-home JDK]        report only, writes nothing",
+                "  analyze  --source DIR [--target 11.0] [--java-home JDK]        write a report only",
                 "  migrate  --source DIR --output DIR [--target 11.0.29] [--java-home JDK] [--verify]",
                 "           [--target-home DIR | --target-dist FILE] [--source-base DIR] [--layout auto|tarball|",
                 "           debian|rpm|windows|docker] [--apps convert|legacy|copy|skip] [--profile tomcat|ee|servlet]",
@@ -566,7 +576,8 @@ public final class Main {
                 "  convert  --in app.war --out app-jakarta.war [--target 11.0]",
                 "",
                 "Source code and frameworks:",
-                "  source     --project DIR (--output DIR | --in-place) [--target 11.0] [--engine builtin|openrewrite]",
+                "  source     --project DIR (--output DIR | --in-place | --dry-run) [--target 11.0]",
+                "             [--engine builtin|openrewrite]",
                 "             [--run-build] [--spring-boot-version X] [--update-taglib-uris]",
                 "  springboot --jar app.jar [--target patch|10.1.62] [--output patched.jar] [--embed-jars-dir DIR]",
                 "",
@@ -580,6 +591,7 @@ public final class Main {
                 "",
                 "Common options: --report-dir DIR --format md,json,html --offline --cache-dir DIR --mirror URL",
                 "                --allow-unverified --force --no-comments --no-jvm-probe --quiet --verbose",
+                "  --dry-run previews migration and writes only the report (source uses the built-in engine).",
                 "",
                 "Exit codes: 0 done, 2 done with open errors (see report), 1 failure, 64 usage error.");
     }
