@@ -11,8 +11,13 @@
 #   TARGET_JAVA                        JDK 17+ home used for the migrated instances (default: JDK 21 in /usr/lib/jvm)
 #   TCU                                command that runs the tool (default: java -jar target/tomcat-upgrader-*-all.jar)
 #   JARS_DIR                           third-party jars for the fixtures (see make-fixtures.sh)
+#   E2E_NETWORK=1                      also run the scenarios that need the Apache mirrors and Maven Central
+#   TCU_NET                            command that runs the tool for scenarios that start Maven or Gradle; they inherit
+#                                      its environment (default: TCU)
+#   MVN                                Maven command for building the Spring Boot applications (default: mvn)
 #
 # Scenarios: tarball101 tarball11 split11 debian windows container source springboot minor9 minor101 (default: all)
+# Network scenarios: download springboot-real source-build (default with E2E_NETWORK=1)
 set -uo pipefail
 
 WORK=${1:?usage: run-e2e.sh WORK_DIR [SCENARIO...]}
@@ -30,7 +35,10 @@ if [ -z "${TCU:-}" ]; then
     [ -n "$JAR" ] || { echo "build the jar first (./build.sh)" >&2; exit 1; }
     TCU="java -jar $JAR"
 fi
-SCENARIOS=${*:-tarball101 tarball11 split11 debian windows container source springboot minor9 minor101}
+SCENARIOS=${*:-tarball101 tarball11 split11 debian windows container source springboot minor9 minor101 \
+${E2E_NETWORK:+download springboot-real source-build}}
+TCU_NET=${TCU_NET:-$TCU}
+MVN=${MVN:-mvn}
 
 PASS=0
 FAIL=0
@@ -62,6 +70,27 @@ tcu() { # runs the tool, keeps its exit code in RC and its output in $OUT/<scena
     RC=$?
 }
 want() { [[ " $SCENARIOS " == *" $1 "* ]]; }
+tcu_net() { # like tcu, with TCU_NET
+    $TCU_NET "$@" > "$OUT/$CURRENT.log" 2>&1
+    RC=$?
+}
+glob_exists() { compgen -G "$1" > /dev/null; }
+# a failed build whose compile errors are all in the given files (Maven "X.java:[l,c]", javac/Gradle "X.java:l: error")
+build_errors_only() { # report file...
+    local r=$1 f files
+    shift
+    files=$(grep -oE '[A-Za-z0-9_]+\.java:(\[[0-9]+,[0-9]+\]|[0-9]+: error)' "$r" | sed -E 's/:.*//' | sort -u)
+    [ -n "$files" ] || return 1
+    for f in $files; do
+        [[ " $* " == *" $f "* ]] || return 1
+    done
+}
+report_value() { # report key: the first word of the value of the "| key | value |" row
+    grep -m1 "^| $2 |" "$1" | awk -F'|' '{split($3, w, " "); print w[1]}'
+}
+served() { # url text: GET url answers with text
+    curl -s --noproxy '*' --max-time 5 "$1" | grep -q -- "$2"
+}
 
 echo "== building fixtures"
 TC9_HOME=$TC9_HOME TC101_HOME=$TC101_HOME "$HERE/make-fixtures.sh" "$FX" > "$WORK/fixtures.log" 2>&1 \
@@ -282,6 +311,90 @@ if want minor101 && [ -n "${TC101_NEW_HOME:-}" ]; then
     check "security fixes listed" has "$R" "X801"
     tcu analyze --source "$FX/tc101-home" --source-base "$FX/tc101-base" --target patch --report-dir "$O-analyze"
     check "analyze --target patch picks the newest 10.1" has "$O-analyze/migration-report.md" "Upgrade type | minor"
+fi
+
+if want download; then
+    CURRENT=download
+    echo "== $CURRENT: target distributions from the Apache mirrors"
+    O="$OUT/$CURRENT"
+    C="$WORK/download-cache"
+    rm -rf "$C"
+    mkdir -p "$C"
+    tcu migrate --source "$FX/tc9-tarball" --output "$O" --target 11.0 --cache-dir "$C" --java-home "$TARGET_JAVA" \
+        --verify --probe /legacy-shop/hello
+    cp "$OUT/$CURRENT.log" "$OUT/$CURRENT-latest.log"
+    R="$O/upgrade-report/migration-report.md"
+    check "exit code 2 (as tarball11)" rc_is 2
+    check "newest 11.0 downloaded from dlcdn.apache.org" has "$OUT/$CURRENT-latest.log" \
+        "Downloading https://dlcdn.apache.org/tomcat/tomcat-11/"
+    check "archive and its checksum cached" glob_exists "$C/apache-tomcat-11.0.*.tar.gz.sha512"
+    check "migrated instance started" has "$R" "Migrated instance started"
+    check "GET /legacy-shop/hello -> 200" has "$R" "GET /legacy-shop/hello -> HTTP 200"
+    V=$(report_value "$R" "Target version")
+    tcu migrate --source "$FX/tc9-tarball" --output "$O-offline" --target "$V" --cache-dir "$C" --offline
+    check "--offline uses the cached archive" has "$OUT/$CURRENT.log" "Using cached"
+    tcu migrate --source "$FX/tc9-tarball" --output "$O-archive" --target 10.1.49 --cache-dir "$C"
+    check "older release downloaded from archive.apache.org" has "$OUT/$CURRENT.log" \
+        "Downloading https://archive.apache.org/dist/tomcat/tomcat-10/v10.1.49/"
+    check "no dlcdn attempt for an archived release" lacks "$OUT/$CURRENT.log" "Downloading https://dlcdn"
+    echo "corrupted" >> "$C/apache-tomcat-10.1.49.tar.gz"
+    tcu migrate --source "$FX/tc9-tarball" --output "$O-archive2" --target 10.1.49 --cache-dir "$C"
+    check "corrupted cache entry detected and downloaded again" has "$OUT/$CURRENT.log" "does not match its checksum"
+fi
+
+if want springboot-real; then
+    CURRENT=springboot-real
+    echo "== $CURRENT: embedded Tomcat of real Spring Boot applications, jars from Maven Central"
+    A="$WORK/boot-apps"
+    rm -rf "$A"
+    "$HERE/make-boot-apps.sh" "$A"
+    port=18480
+    for n in sb2 sb3 sb4; do
+        (cd "$A/$n" && $MVN -B -q -ntp package -DskipTests) > "$OUT/$CURRENT-$n-build.log" 2>&1
+        check "$n: application built with Maven" exists "$A/$n/target/hello-$n-1.0.jar"
+        tcu springboot --jar "$A/$n/target/hello-$n-1.0.jar" --output "$A/$n/patched.jar" --report-dir "$A/$n/report"
+        R="$A/$n/report/migration-report.md"
+        V=$(report_value "$R" "Target version")
+        check "$n: embedded Tomcat replaced (newest of its line by default)" has "$OUT/$CURRENT.log" \
+            "repo.maven.apache.org/maven2/org/apache/tomcat/embed/tomcat-embed-core/$V/"
+        port=$((port + 1))
+        "$TARGET_JAVA/bin/java" -jar "$A/$n/patched.jar" --server.port=$port > "$OUT/$CURRENT-$n-run.log" 2>&1 &
+        pid=$!
+        for _ in $(seq 1 60); do served "http://127.0.0.1:$port/hello" "Hello" && break; sleep 1; done
+        check "$n: patched application serves requests on Tomcat $V" served "http://127.0.0.1:$port/hello" \
+            "Apache Tomcat/$V"
+        kill $pid 2>/dev/null
+        wait $pid 2>/dev/null
+    done
+fi
+
+if want source-build; then
+    CURRENT=source-build
+    echo "== $CURRENT: migrated projects built with Maven and Gradle, both engines"
+    for engine in builtin openrewrite; do
+        for p in maven-war gradle-war; do
+            O="$OUT/$CURRENT-$engine-$p"
+            tcu_net source --project "$FX/projects/$p" --output "$O" --target 11.0 --engine $engine --run-build
+            R="$O-upgrade-report/migration-report.md"
+            check "$engine/$p: build fails only where the report asks for work (SingleThreadModel)" \
+                build_errors_only "$R" CounterServlet.java
+            check "$engine/$p: SingleThreadModel reported" has "$R" "SingleThreadModel was removed"
+            check "$engine/$p: WebSocket client API added" grep -rq "jakarta.websocket-client-api" \
+                "$O/pom.xml" "$O/build.gradle"
+        done
+        O="$OUT/$CURRENT-$engine-boot2"
+        if [ $engine = builtin ]; then
+            tcu_net source --project "$FX/projects/boot2" --output "$O" --target 11.0 --spring-boot-version 4.0.0 \
+                --run-build
+        else
+            tcu_net source --project "$FX/projects/boot2" --output "$O" --target 11.0 --engine openrewrite --run-build
+        fi
+        R="$O-upgrade-report/migration-report.md"
+        check "$engine/boot2: Spring Boot 4 project builds" has "$R" "Build succeeded"
+        check "$engine/boot2: embedded Tomcat pinned to the target" has "$O/pom.xml" "<tomcat.version>11.0."
+    done
+    check "openrewrite: versions recorded in the report" has "$OUT/$CURRENT-openrewrite-boot2-upgrade-report/migration-report.md" \
+        "| OpenRewrite | rewrite-maven-plugin"
 fi
 
 echo

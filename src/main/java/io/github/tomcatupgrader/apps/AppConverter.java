@@ -8,7 +8,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.Enumeration;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -32,6 +35,20 @@ import io.github.tomcatupgrader.util.FileUtil;
 public final class AppConverter {
 
     private final MigrationContext ctx;
+
+    /**
+     * The javax-to-jakarta profiles the bundled migration tool offers, in lower case: tomcat and ee, and servlet in
+     * migration tool releases that have it (JEE8 converts the other way and is left out).
+     */
+    public static String[] profiles() {
+        List<String> names = new ArrayList<>();
+        for (EESpecProfiles p : EESpecProfiles.values()) {
+            if ("javax".equals(p.getSource())) {
+                names.add(p.name().toLowerCase(Locale.ROOT));
+            }
+        }
+        return names.toArray(new String[0]);
+    }
 
     public AppConverter(MigrationContext ctx) {
         this.ctx = ctx;

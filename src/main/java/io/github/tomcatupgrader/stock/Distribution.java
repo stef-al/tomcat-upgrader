@@ -1,17 +1,10 @@
 package io.github.tomcatupgrader.stock;
 
 import java.io.IOException;
-import java.io.InputStream;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -23,6 +16,7 @@ import io.github.tomcatupgrader.core.TomcatVersion;
 import io.github.tomcatupgrader.discovery.InstallationDetector;
 import io.github.tomcatupgrader.util.Archives;
 import io.github.tomcatupgrader.util.FileUtil;
+import io.github.tomcatupgrader.util.Http;
 import io.github.tomcatupgrader.util.Log;
 
 /** Obtains an official Apache Tomcat distribution: from a directory, a local archive or a verified download. */
@@ -36,7 +30,6 @@ public final class Distribution {
     private final String mirror;
     private final boolean offline;
     private final boolean allowUnverified;
-    private HttpClient http;
 
     public Distribution(Path cacheDir, String mirror, boolean offline, boolean allowUnverified) {
         this.cacheDir = cacheDir != null ? cacheDir
@@ -57,18 +50,14 @@ public final class Distribution {
      * version. Falls back to the newest version bundled with this tool when offline.
      */
     public TomcatVersion resolveVersion(String request) {
-        String r = request.trim().toLowerCase(Locale.ROOT);
-        if (r.equals("latest")) {
-            r = "11.0";
+        String line = lineOf(request);
+        if (line == null) {
+            return TomcatVersion.parse(request.trim());
         }
-        if (r.matches("\\d+\\.\\d+\\.\\d+(-m\\d+)?")) {
-            return TomcatVersion.parse(request);
-        }
-        String line = r.matches("\\d+") ? (r.equals("10") ? "10.1" : r + ".0") : r;
         String major = line.substring(0, line.indexOf('.'));
         if (!offline) {
             try {
-                String listing = fetchString(DLCDN + "/tomcat-" + major + "/");
+                String listing = Http.getString(DLCDN + "/tomcat-" + major + "/", Duration.ofSeconds(30));
                 Matcher m = Pattern.compile("v(" + Pattern.quote(line) + "\\.\\d+)/").matcher(listing);
                 TomcatVersion best = null;
                 while (m.find()) {
@@ -81,7 +70,8 @@ public final class Distribution {
                     return best;
                 }
             } catch (IOException e) {
-                Log.debug("Cannot list releases on dlcdn.apache.org: %s", e.getMessage());
+                Log.warn("Cannot list the %s releases on dlcdn.apache.org (%s); if you are %s.", line,
+                        e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName(), Http.PROXY_HINT);
             }
         }
         TomcatVersion known = StockConfig.bundled().latest(line);
@@ -91,6 +81,28 @@ public final class Distribution {
         Log.warn("Using %s, the newest %s release known to this build of the tool; pass an exact version (--target X.Y.Z) "
                 + "to use a newer one.", known, line);
         return known;
+    }
+
+    /**
+     * The release line a version request names ({@code 11}, {@code 11.0}, {@code latest} give 11.0, {@code 10} gives
+     * 10.1), or null for an exact version such as {@code 11.0.29}.
+     */
+    public static String lineOf(String request) {
+        String r = request.trim().toLowerCase(Locale.ROOT);
+        if (r.equals("latest")) {
+            return "11.0";
+        }
+        if (r.matches("\\d+\\.\\d+\\.\\d+(-m\\d+)?")) {
+            return null;
+        }
+        if (r.matches("\\d+")) {
+            return r.equals("10") ? "10.1" : r + ".0";
+        }
+        if (!r.matches("\\d+\\.\\d+")) {
+            throw new IllegalArgumentException("Unknown target " + request + " (expected a release line such as 11.0, "
+                    + "an exact version such as 11.0.29, or patch)");
+        }
+        return r;
     }
 
     /** Extracts (or downloads and extracts) the distribution for {@code v} into {@code dest}. Returns CATALINA_HOME. */
@@ -123,9 +135,14 @@ public final class Distribution {
     private Path download(TomcatVersion v, boolean windows) throws IOException {
         String name = "apache-tomcat-" + v + (windows ? "-windows-x64.zip" : ".tar.gz");
         Path cached = cacheDir.resolve(name);
-        if (Files.isRegularFile(cached) && Files.isRegularFile(cacheDir.resolve(name + ".sha512"))) {
-            Log.info("Using cached %s", cached);
-            return cached;
+        Path cachedSum = cacheDir.resolve(name + ".sha512");
+        if (Files.isRegularFile(cached) && Files.isRegularFile(cachedSum)) {
+            if (parseChecksum(Files.readString(cachedSum)).equalsIgnoreCase(sha512(cached))) {
+                Log.info("Using cached %s", cached);
+                return cached;
+            }
+            Log.warn("Cached %s does not match its checksum; downloading it again", cached);
+            Files.delete(cached);
         }
         if (offline) {
             throw new IOException("Offline mode and " + name + " is not in " + cacheDir
@@ -140,17 +157,37 @@ public final class Distribution {
         bases.add(DLCDN + "/tomcat-" + major + "/v" + v + "/bin/");
         bases.add(ARCHIVE + "/tomcat-" + major + "/v" + v + "/bin/");
         String expected = null;
+        List<String> sums = new ArrayList<>();
         for (String b : bases) {
+            sums.add(b + name + ".sha512");
+        }
+        if (!windows) {
+            // the same archive is published to Maven Central
+            sums.add(CENTRAL + "/" + v + "/tomcat-" + v + ".tar.gz.sha512");
+        }
+        IOException why = null;
+        String checksumFrom = null;
+        for (String u : sums) {
             try {
-                expected = parseChecksum(fetchString(b + name + ".sha512"));
+                Http.Text t = Http.getText(u, Duration.ofSeconds(60));
+                expected = parseChecksum(t.body);
+                // dlcdn redirects checksum requests of older releases to archive.apache.org: take the archive there
+                String from = t.uri.toString();
+                Log.debug("SHA-512 of %s from %s", name, from);
+                if (from.endsWith(".sha512") && (t.uri.getHost() != null && t.uri.getHost().endsWith(".apache.org")
+                        || from.startsWith(CENTRAL))) {
+                    checksumFrom = from.substring(0, from.length() - ".sha512".length());
+                }
                 break;
             } catch (IOException e) {
-                Log.debug("No checksum at %s: %s", b, e.getMessage());
+                why = e;
+                Log.debug("No checksum at %s: %s", u, e.getMessage());
             }
         }
         if (expected == null && !allowUnverified) {
-            throw new IOException("Could not fetch the SHA-512 checksum for " + name
-                    + " from Apache; use --allow-unverified to skip verification");
+            throw new IOException("Could not fetch the SHA-512 checksum for " + name + " from Apache or Maven Central ("
+                    + (why != null ? why.getMessage() : "") + "); if you are " + Http.PROXY_HINT
+                    + " (--target-dist, --target-home). --allow-unverified skips the verification.");
         }
         List<String> urls = new ArrayList<>();
         for (String b : bases) {
@@ -159,12 +196,17 @@ public final class Distribution {
         if (!windows) {
             urls.add(CENTRAL + "/" + v + "/tomcat-" + v + ".tar.gz");
         }
+        if (checksumFrom != null) {
+            // the server that has the checksum has the archive: older releases are only on archive.apache.org
+            urls.remove(checksumFrom);
+            urls.add(0, checksumFrom);
+        }
         Path part = cacheDir.resolve(name + ".part");
         IOException last = null;
         for (String u : urls) {
             try {
                 Log.info("Downloading %s", u);
-                fetchToFile(u, part);
+                Http.getFile(u, part, Duration.ofMinutes(10));
                 String actual = sha512(part);
                 if (expected != null && !expected.equalsIgnoreCase(actual)) {
                     throw new IOException("SHA-512 mismatch for " + u);
@@ -177,70 +219,15 @@ public final class Distribution {
                 Log.debug("Download failed from %s: %s", u, e.getMessage());
             }
         }
-        throw new IOException("Could not download " + name + (last != null ? ": " + last.getMessage() : ""));
+        throw new IOException("Could not download " + name + (last != null ? " (" + last.getMessage() + ")" : "")
+                + "; if you are " + Http.PROXY_HINT + " (--target-dist, --target-home)");
     }
 
     static String parseChecksum(String text) throws IOException {
-        Matcher m = Pattern.compile("([0-9a-fA-F]{128})").matcher(text);
-        if (!m.find()) {
-            throw new IOException("No SHA-512 value found");
-        }
-        return m.group(1);
+        return Http.checksumIn(text, 128);
     }
 
     public static String sha512(Path p) throws IOException {
-        try {
-            MessageDigest md = MessageDigest.getInstance("SHA-512");
-            try (InputStream in = Files.newInputStream(p)) {
-                byte[] b = new byte[65536];
-                int n;
-                while ((n = in.read(b)) > 0) {
-                    md.update(b, 0, n);
-                }
-            }
-            StringBuilder sb = new StringBuilder();
-            for (byte x : md.digest()) {
-                sb.append(String.format("%02x", x));
-            }
-            return sb.toString();
-        } catch (NoSuchAlgorithmException e) {
-            throw new IOException(e);
-        }
-    }
-
-    private HttpClient http() {
-        if (http == null) {
-            http = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NORMAL)
-                    .connectTimeout(Duration.ofSeconds(20)).build();
-        }
-        return http;
-    }
-
-    private String fetchString(String url) throws IOException {
-        try {
-            HttpResponse<String> r = http().send(HttpRequest.newBuilder(URI.create(url))
-                    .timeout(Duration.ofSeconds(60)).GET().build(), HttpResponse.BodyHandlers.ofString());
-            if (r.statusCode() != 200) {
-                throw new IOException("HTTP " + r.statusCode() + " for " + url);
-            }
-            return r.body();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IOException(e);
-        }
-    }
-
-    private void fetchToFile(String url, Path out) throws IOException {
-        try {
-            HttpResponse<Path> r = http().send(HttpRequest.newBuilder(URI.create(url))
-                    .timeout(Duration.ofMinutes(10)).GET().build(), HttpResponse.BodyHandlers.ofFile(out));
-            if (r.statusCode() != 200) {
-                Files.deleteIfExists(out);
-                throw new IOException("HTTP " + r.statusCode() + " for " + url);
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IOException(e);
-        }
+        return Http.digest("SHA-512", p);
     }
 }

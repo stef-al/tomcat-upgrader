@@ -3,7 +3,9 @@ package io.github.tomcatupgrader.source;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
@@ -49,13 +51,15 @@ public final class SourceTextMigrator {
         MANUAL.put(Pattern.compile("\\.(getValueNames|putValue|removeValue)\\("), "HttpSession getValueNames/putValue/"
                 + "removeValue were removed; use getAttributeNames/setAttribute/removeAttribute");
         MANUAL.put(Pattern.compile("\\.setStatus\\(\\s*[^,()]+,\\s*[^)]+\\)"), "setStatus(int, String) was removed; "
-                + "use setStatus(int) or sendError(int, String)");
+                + "use setStatus(int) (Tomcat has not sent the message since 8.5) or sendError(int, String)");
         MANUAL.put(Pattern.compile("\\b(getServlets|getServletNames)\\(\\)"), "ServletContext.getServlets/"
                 + "getServletNames were removed");
-        MANUAL.put(Pattern.compile("\\.log\\(\\s*\\w+\\s*,\\s*\"[^\"]*\"\\s*\\)"), "Check: ServletContext.log("
-                + "Exception, String) was removed; use log(String, Throwable)");
-        MANUAL.put(Pattern.compile("request\\w*\\.getRealPath\\("), "ServletRequest.getRealPath was removed; use "
-                + "ServletContext.getRealPath");
+        // a ServletContext-like receiver, an argument that is not a string, then a string
+        MANUAL.put(Pattern.compile("(?:getServletContext\\(\\s*\\)|\\b\\w*(?:[cC]ontext|[cC]tx)\\w*)\\s*\\.\\s*log\\s*\\(\\s*"
+                + "(?!\")(?:[^,;()\"]|\\([^()]*\\))+,\\s*\""), "ServletContext.log(Exception, String) was removed; use "
+                + "log(String, Throwable)");
+        MANUAL.put(Pattern.compile("\\b(?:req|request)\\w*\\s*\\.\\s*getRealPath\\s*\\("), "ServletRequest.getRealPath was "
+                + "removed; use getServletContext().getRealPath");
         MANUAL.put(Pattern.compile("isParmetersProvided\\("), "MethodExpression.isParmetersProvided was removed; use "
                 + "isParametersProvided");
         MANUAL.put(Pattern.compile("getFeatureDescriptors\\("), "ELResolver.getFeatureDescriptors was removed in EL "
@@ -160,19 +164,29 @@ public final class SourceTextMigrator {
                         + f.getKey().pattern().replace("\\", "") + " with " + f.getValue()).build());
             }
         }
+        RemovedServletApi.Result r = RemovedServletApi.fix(out);
+        out = r.text;
+        for (Map.Entry<String, Integer> c : r.changes.entrySet()) {
+            ctx.add(Rules.SRC_API.finding(Severity.INFO).file(rel).fixed(true).message("Replaced removed "
+                    + c.getKey() + (c.getValue() > 1 ? " (" + c.getValue() + " calls)" : "")).build());
+        }
         String[] lines = out.split("\n", -1);
         for (Map.Entry<Pattern, String> f : MANUAL.entrySet()) {
+            if (f.getValue().contains("Tomcat 11") && ctx.targetVersion.major() < 11) {
+                continue;
+            }
+            List<Integer> at = new ArrayList<>();
             for (int i = 0; i < lines.length; i++) {
-                if (f.getKey().matcher(lines[i]).find() && !lines[i].trim().startsWith("//")
-                        && !lines[i].trim().startsWith("*")) {
-                    boolean onlyIn11 = f.getValue().contains("Tomcat 11");
-                    if (onlyIn11 && ctx.targetVersion.major() < 11) {
-                        break;
-                    }
-                    ctx.add(Rules.SRC_API.finding(Severity.ERROR).file(rel).line(i + 1).message(f.getValue())
-                            .detail(lines[i].trim()).build());
-                    break;
+                String l = lines[i].trim();
+                if (f.getKey().matcher(lines[i]).find() && !l.startsWith("//") && !l.startsWith("*")) {
+                    at.add(i + 1);
                 }
+            }
+            if (!at.isEmpty()) {
+                ctx.add(Rules.SRC_API.finding(Severity.ERROR).file(rel).line(at.get(0)).message(f.getValue()
+                        + (at.size() > 1 ? " (lines " + at.stream().map(String::valueOf)
+                                .collect(java.util.stream.Collectors.joining(", ")) + ")" : ""))
+                        .detail(lines[at.get(0) - 1].trim()).build());
             }
         }
         return out;

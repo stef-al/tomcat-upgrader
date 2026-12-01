@@ -21,6 +21,9 @@ public final class Namespaces {
     public static final Pattern TOMCAT = Pattern.compile("javax([/\\.](annotation[/\\.](" + ANNOTATION_CLASSES + ")"
             + "|ejb|el|mail|persistence|security[/\\.]auth[/\\.]message|servlet|transaction(?![/\\.]xa)|websocket))");
 
+    /** Only the Servlet API (migration tool profile SERVLET). */
+    public static final Pattern SERVLET = Pattern.compile("javax([/\\.](servlet))");
+
     /** Every Java EE package (migration tool profile EE). */
     public static final Pattern EE = Pattern.compile("javax([/\\.](activation|annotation[/\\.](" + ANNOTATION_CLASSES
             + ")|batch|decorator|ejb|el|enterprise|faces|jms|json|jws|interceptor|inject|mail|management[/\\.]j2ee"
@@ -36,6 +39,8 @@ public final class Namespaces {
         switch (name.toUpperCase(Locale.ROOT)) {
             case "EE":
                 return EE;
+            case "SERVLET":
+                return SERVLET;
             default:
                 return TOMCAT;
         }

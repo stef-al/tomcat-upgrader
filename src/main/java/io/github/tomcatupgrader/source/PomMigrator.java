@@ -1,6 +1,7 @@
 package io.github.tomcatupgrader.source;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
@@ -19,6 +20,8 @@ public final class PomMigrator {
 
     private final MigrationContext ctx;
     private String file;
+    /** groupId:artifactId of every dependency in the pom being migrated. */
+    private final Set<String> declared = new HashSet<>();
     /** Spring Boot version found in the parent or BOM. */
     public String springBootVersion;
 
@@ -30,6 +33,7 @@ public final class PomMigrator {
         this.file = fileLabel;
         XmlDocument d = XmlDocument.parse(text).keepRemovedAsComments(false);
         XmlElement project = d.root();
+        collectDeclared(project);
         int required = ctx.targetVersion.minimumJava();
         // Spring Boot parent
         XmlElement parent = project.child("parent");
@@ -75,13 +79,58 @@ public final class PomMigrator {
         return d.render();
     }
 
+    private void collectDeclared(XmlElement project) {
+        declared.clear();
+        for (XmlElement dep : project.descendants("dependency")) {
+            declared.add(dep.childText("groupId") + ":" + dep.childText("artifactId"));
+        }
+    }
+
+    /** True if the mapping adds an artifact the pom does not declare yet. */
+    private boolean extraMissing(DependencyMap.Mapping m) {
+        return m.extra != null && !declared.contains(m.extra.newGroup + ":" + m.extra.newArtifact);
+    }
+
+    /** Declares the mapping's companion artifact next to {@code dep}, with the same scope. */
+    private void insertExtra(XmlDocument d, XmlElement dep, DependencyMap.Mapping m) {
+        String scope = dep.childText("scope");
+        String xml = "<dependency>\n\t<groupId>" + m.extra.newGroup + "</groupId>\n\t<artifactId>"
+                + m.extra.newArtifact + "</artifactId>\n" + (dep.child("version") != null ? "\t<version>"
+                        + version(m.extra) + "</version>\n" : "") + (scope != null ? "\t<scope>" + scope
+                                + "</scope>\n" : "") + "</dependency>";
+        d.insertAfter(dep, xml);
+        declared.add(m.extra.newGroup + ":" + m.extra.newArtifact);
+    }
+
+    /**
+     * Adds companion artifacts that are missing next to dependencies already on their Jakarta coordinates (for
+     * example after OpenRewrite): the WebSocket client API, the JSTL implementation.
+     */
+    public String addCompanions(String text, String fileLabel) {
+        this.file = fileLabel;
+        XmlDocument d = XmlDocument.parse(text).keepRemovedAsComments(false);
+        XmlElement project = d.root();
+        collectDeclared(project);
+        for (XmlElement dep : project.descendants("dependency")) {
+            String g = dep.childText("groupId");
+            String a = dep.childText("artifactId");
+            DependencyMap.Mapping m = g == null || a == null ? null : DependencyMap.find(g, a);
+            if (m != null && g.equals(m.newGroup) && a.equals(m.newArtifact) && extraMissing(m)) {
+                insertExtra(d, dep, m);
+                finding(Rules.SRC_DEPENDENCY, Severity.INFO, dep, "Added " + m.extra.newGroup + ":"
+                        + m.extra.newArtifact + " next to " + g + ":" + a + (m.note != null ? " - " + m.note : ""),
+                        true);
+            }
+        }
+        return d.render();
+    }
+
     private void dependency(XmlDocument d, XmlElement project, XmlElement dep, String g, String a) {
         XmlElement verEl = dep.child("version");
         String version = verEl == null ? null : verEl.text().trim();
         DependencyMap.Mapping m = DependencyMap.find(g, a);
-        if (m != null && (!g.equals(m.newGroup) || !a.equals(m.newArtifact) || !version(m).equals(resolveProp(project,
-                version)))) {
-            boolean coordsChange = !g.equals(m.newGroup) || !a.equals(m.newArtifact);
+        boolean coordsChange = m != null && (!g.equals(m.newGroup) || !a.equals(m.newArtifact));
+        if (m != null && (coordsChange || !version(m).equals(resolveProp(project, version)) || extraMissing(m))) {
             if (!ctx.toJakarta() && coordsChange) {
                 return;
             }
@@ -91,18 +140,14 @@ public final class PomMigrator {
             if (verEl != null) {
                 d.setText(verEl, nv);
             }
-            String scope = dep.childText("scope");
-            if (m.extra != null) {
-                String xml = "<dependency>\n\t<groupId>" + m.extra.newGroup + "</groupId>\n\t<artifactId>"
-                        + m.extra.newArtifact + "</artifactId>\n" + (verEl != null ? "\t<version>" + version(m.extra)
-                                + "</version>\n" : "") + (scope != null ? "\t<scope>" + scope + "</scope>\n" : "")
-                        + "</dependency>";
-                d.insertAfter(dep, xml);
+            boolean extra = extraMissing(m);
+            if (extra) {
+                insertExtra(d, dep, m);
             }
             finding(Rules.SRC_DEPENDENCY, Severity.INFO, dep, g + ":" + a + (version != null ? ":" + version : "")
                     + " -> " + m.newGroup + ":" + m.newArtifact + (verEl != null ? ":" + nv : " (version managed "
-                            + "elsewhere)") + (m.extra != null ? " + " + m.extra.newGroup + ":" + m.extra.newArtifact
-                                    : "") + (m.note != null ? " - " + m.note : ""), true);
+                            + "elsewhere)") + (extra ? " + " + m.extra.newGroup + ":" + m.extra.newArtifact : "")
+                    + (m.note != null && extra ? " - " + m.note : ""), true);
             return;
         }
         if (DependencyMap.isTomcatArtifact(g) && verEl != null) {
@@ -145,12 +190,34 @@ public final class PomMigrator {
             finding(Rules.SRC_SPRING_BOOT, Severity.WARNING, versionEl, where + " " + v + " -> "
                     + ctx.options.springBootVersion + "; Spring Boot major upgrades also need code changes - review "
                     + "the Spring Boot migration guide or use --engine openrewrite", true);
+            if (ctx.targetVersion.line().equals(Libraries.tomcatLineForSpringBoot(ctx.options.springBootVersion))) {
+                pinTomcatVersion(d, ctx.options.springBootVersion);
+            }
         } else {
             finding(Rules.SRC_SPRING_BOOT, Severity.ERROR, versionEl, "Spring Boot " + v + " embeds Tomcat " + line
                     + "; Tomcat " + ctx.targetVersion.line() + " needs Spring Boot " + wanted + ". Use --engine "
                     + "openrewrite (recipe " + OpenRewrite.springBootRecipe(ctx.targetVersion) + ") or pass "
                     + "--spring-boot-version", false);
         }
+    }
+
+    /**
+     * Pins the embedded Tomcat of a Spring Boot project whose Spring Boot version already uses the target line (for
+     * example after OpenRewrite upgraded Spring Boot) to the target release.
+     */
+    public String pinEmbeddedTomcat(String text, String fileLabel) {
+        this.file = fileLabel;
+        XmlDocument d = XmlDocument.parse(text).keepRemovedAsComments(false);
+        XmlElement parent = d.root().child("parent");
+        if (parent == null || !"org.springframework.boot".equals(parent.childText("groupId"))) {
+            return text;
+        }
+        String v = resolveProp(d.root(), parent.childText("version"));
+        if (v == null || !ctx.targetVersion.line().equals(Libraries.tomcatLineForSpringBoot(v))) {
+            return text;
+        }
+        pinTomcatVersion(d, v);
+        return d.render();
     }
 
     /**

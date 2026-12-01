@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.Locale;
 
 import io.github.tomcatupgrader.Version;
+import io.github.tomcatupgrader.apps.AppConverter;
 import io.github.tomcatupgrader.apps.ArtifactTool;
 import io.github.tomcatupgrader.container.ContainerMigrator;
 import io.github.tomcatupgrader.core.Finding;
@@ -87,12 +88,29 @@ public final class Main {
             Log.error("%s", e.getMessage());
             return 64;
         } catch (IOException | RuntimeException e) {
-            Log.error("%s", e.toString());
+            Log.error("%s", describe(e));
             if (o.verbose) {
                 e.printStackTrace();
             }
             return 1;
         }
+    }
+
+    /** A failure as the user should read it: the message of an I/O problem, the full exception for anything else. */
+    static String describe(Exception e) {
+        if (e instanceof java.nio.file.NoSuchFileException) {
+            return "No such file or directory: " + e.getMessage();
+        }
+        if (e instanceof java.nio.file.AccessDeniedException) {
+            return "Permission denied: " + e.getMessage();
+        }
+        if (e instanceof java.nio.file.FileAlreadyExistsException) {
+            return "Already exists: " + e.getMessage();
+        }
+        if (e instanceof IOException && e.getMessage() != null && !e.getMessage().isBlank()) {
+            return e.getMessage();
+        }
+        return e.toString();
     }
 
     // ------------------------------------------------------------------ commands
@@ -141,7 +159,8 @@ public final class Main {
         ctx.sourceVersion = o.sourceVersion != null ? TomcatVersion.parse(o.sourceVersion)
                 : StockConfig.bundled().latest("9.0");
         String wanted = o.targetVersion != null ? o.targetVersion : defaultTarget;
-        if (wanted.equalsIgnoreCase("patch") || wanted.equalsIgnoreCase("minor")) {
+        if (wanted.equalsIgnoreCase("patch") || wanted.equalsIgnoreCase("minor")
+                || wanted.equalsIgnoreCase("latest-patch")) {
             wanted = ctx.sourceVersion.line();
         }
         ctx.targetVersion = d.resolveVersion(wanted);
@@ -218,7 +237,15 @@ public final class Main {
             throw new IllegalArgumentException("--jar <executable jar/war> is required");
         }
         Report report = new Report("springboot");
-        MigrationContext ctx = standaloneContext(o, report, "10.1");
+        MigrationContext ctx = new MigrationContext(o, report);
+        // only releases of the embedded line can be swapped in: by default the newest one (resolved by the tool)
+        String wanted = o.targetVersion == null ? "patch" : o.targetVersion.trim().toLowerCase(Locale.ROOT);
+        if (!wanted.equals("patch") && !wanted.equals("minor") && !wanted.equals("latest-patch")) {
+            ctx.targetVersion = new Distribution(o.cacheDir, o.mirror, o.offline, true).resolveVersion(wanted);
+        }
+        if (o.javaHome != null) {
+            ctx.targetJava = JavaRuntime.at(o.javaHome);
+        }
         new SpringBootJarTool(ctx).run(o.jar, o.output);
         return finish(o, report, o.reportDir != null ? o.reportDir : Paths.get("tomcat-upgrade-report"));
     }
@@ -382,8 +409,8 @@ public final class Main {
                             "copy", "skip").toUpperCase(Locale.ROOT));
                     break;
                 case "--profile":
-                    // the profiles of the Apache Tomcat migration tool for Jakarta EE
-                    o.profile = choice(a, v != null ? v : args[++i], "tomcat", "ee").toUpperCase(Locale.ROOT);
+                    // the profiles of the bundled Apache Tomcat migration tool for Jakarta EE
+                    o.profile = choice(a, v != null ? v : args[++i], AppConverter.profiles()).toUpperCase(Locale.ROOT);
                     o.profileSet = true;
                     break;
                 case "--preserve-behavior":
@@ -524,7 +551,7 @@ public final class Main {
                 "  analyze  --source DIR [--target 11.0] [--java-home JDK]        report only, writes nothing",
                 "  migrate  --source DIR --output DIR [--target 11.0.29] [--java-home JDK] [--verify]",
                 "           [--target-home DIR | --target-dist FILE] [--source-base DIR] [--layout auto|tarball|",
-                "           debian|rpm|windows|docker] [--apps convert|legacy|copy|skip] [--profile tomcat|ee]",
+                "           debian|rpm|windows|docker] [--apps convert|legacy|copy|skip] [--profile tomcat|ee|servlet]",
                 "           [--preserve-behavior] [--windows-service-export FILE.reg] [--systemd-unit FILE]",
                 "  verify   --home CATALINA_HOME [--base CATALINA_BASE] [--java-home JDK] [--probe /path]",
                 "",
@@ -535,7 +562,7 @@ public final class Main {
                 "Source code and frameworks:",
                 "  source     --project DIR (--output DIR | --in-place) [--target 11.0] [--engine builtin|openrewrite]",
                 "             [--run-build] [--spring-boot-version X] [--update-taglib-uris]",
-                "  springboot --jar app.jar [--target 10.1.62] [--output patched.jar] [--embed-jars-dir DIR]",
+                "  springboot --jar app.jar [--target patch|10.1.62] [--output patched.jar] [--embed-jars-dir DIR]",
                 "",
                 "Containers:",
                 "  container  [--dockerfile Dockerfile [--context DIR]] [--k8s FILE|DIR ...] --output DIR",

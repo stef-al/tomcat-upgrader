@@ -1,12 +1,13 @@
 #!/bin/sh
 # Builds the single executable jar without Maven: needs only a JDK 11+ and the Apache Tomcat migration tool jar.
+# The Maven build (mvn package) is the reference build; this script is for machines without Maven Central access.
 #
 #   ./build.sh            compile and package target/tomcat-upgrader-<version>-all.jar
 #   ./build.sh test       also compile and run the unit tests (needs junit-platform-console-standalone)
 #
 # Environment:
-#   MIGRATION_JAR  jakartaee-migration-<version>-shaded.jar
-#                  (default: the Debian/Ubuntu package path, then target/lib/*.jar)
+#   MIGRATION_JAR  jakartaee-migration-<version>-shaded.jar (default: the version in pom.xml from the local
+#                  Maven repository, then the Debian/Ubuntu package path, then target/lib/*.jar)
 #   JUNIT_JAR      junit-platform-console-standalone-<version>.jar (default: Debian/Ubuntu package path)
 #   JAVA_HOME      JDK to use (default: javac on the PATH)
 set -eu
@@ -20,7 +21,9 @@ JAR=$(bin jar)
 JAVA=$(bin java)
 
 if [ -z "${MIGRATION_JAR:-}" ]; then
-    for c in /usr/share/tomcat-jakartaee-migration/lib/jakartaee-migration-shaded.jar target/lib/jakartaee-migration-*-shaded.jar; do
+    MV=$(sed -n 's:.*<jakartaee-migration.version>\(.*\)</jakartaee-migration.version>.*:\1:p' pom.xml)
+    M2="${HOME}/.m2/repository/org/apache/tomcat/jakartaee-migration/$MV/jakartaee-migration-$MV-shaded.jar"
+    for c in "$M2" /usr/share/tomcat-jakartaee-migration/lib/jakartaee-migration-shaded.jar target/lib/jakartaee-migration-*-shaded.jar; do
         if [ -f "$c" ]; then MIGRATION_JAR=$c; break; fi
     done
 fi

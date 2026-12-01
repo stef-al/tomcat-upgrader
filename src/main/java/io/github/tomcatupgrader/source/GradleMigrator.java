@@ -34,6 +34,22 @@ public final class GradleMigrator {
         this.ctx = ctx;
     }
 
+    /** True if the build file declares group:artifact (string or map notation). */
+    static boolean declares(String text, String group, String artifact) {
+        return Pattern.compile("[\"']" + Pattern.quote(group + ":" + artifact) + "[:\"']").matcher(text).find()
+                || Pattern.compile("group\\s*[:=]\\s*[\"']" + Pattern.quote(group) + "[\"']\\s*,\\s*name\\s*[:=]\\s*[\"']"
+                        + Pattern.quote(artifact) + "[\"']").matcher(text).find();
+    }
+
+    /**
+     * Adds companion artifacts missing next to dependencies already on their Jakarta coordinates (for example after
+     * OpenRewrite): the WebSocket client API, the JSTL implementation.
+     */
+    public String addCompanions(String text, String fileLabel) {
+        this.file = fileLabel;
+        return replaceMapNotation(replaceGav(text));
+    }
+
     public String migrate(String text, String fileLabel) {
         this.file = fileLabel;
         String out = text;
@@ -78,7 +94,7 @@ public final class GradleMigrator {
                 if (map != null && ctx.toJakarta()) {
                     String nv = map.version(ctx.targetVersion);
                     replacement = q + map.newGroup + ":" + map.newArtifact + ":" + nv + rest + q;
-                    if (map.extra != null) {
+                    if (map.extra != null && !declares(text, map.extra.newGroup, map.extra.newArtifact)) {
                         Matcher cfg = Pattern.compile("^(\\s*)(\\w+)").matcher(line);
                         if (cfg.find()) {
                             String coords = map.extra.newGroup + ":" + map.extra.newArtifact + ":"
@@ -87,9 +103,11 @@ public final class GradleMigrator {
                                     + "'");
                         }
                     }
-                    finding(Severity.INFO, i + 1, g + ":" + a + ":" + v + " -> " + map.newGroup + ":"
-                            + map.newArtifact + ":" + nv + (map.extra != null ? " (+ " + map.extra.newArtifact + ")"
-                                    : ""), true);
+                    if (!replacement.equals(m.group(0)) || extraLine != null) {
+                        finding(Severity.INFO, i + 1, g + ":" + a + ":" + v + " -> " + map.newGroup + ":"
+                                + map.newArtifact + ":" + nv + (extraLine != null ? " (+ " + map.extra.newArtifact
+                                        + ")" : ""), true);
+                    }
                 } else if (DependencyMap.isTomcatArtifact(g) && !v.startsWith("$")) {
                     replacement = q + g + ":" + a + ":" + ctx.targetVersion + rest + q;
                     finding(Severity.INFO, i + 1, g + ":" + a + " " + v + " -> " + ctx.targetVersion, true);
@@ -119,23 +137,51 @@ public final class GradleMigrator {
     private String replaceMapNotation(String text) {
         Matcher m = MAP_NOTATION.matcher(text);
         StringBuilder sb = new StringBuilder();
+        String sep = text.contains("\r\n") ? "\r\n" : "\n";
+        boolean kotlin = file != null && file.endsWith(".kts");
+        int last = 0;
         while (m.find()) {
+            if (m.start() < last) {
+                continue;
+            }
             String g = m.group(2);
             String a = m.group(4);
             String v = m.group(6);
             String replacement = m.group(0);
             DependencyMap.Mapping map = DependencyMap.find(g, a);
+            String extraLine = null;
             if (map != null && ctx.toJakarta()) {
                 String q = m.group(1);
                 String nv = map.version(ctx.targetVersion);
                 replacement = replacement.replace(q + g + q, q + map.newGroup + q).replace(q + a + q, q
                         + map.newArtifact + q).replace(q + v + q, q + nv + q);
-                finding(Severity.INFO, lineOf(text, m.start()), g + ":" + a + ":" + v + " -> " + map.newGroup + ":"
-                        + map.newArtifact + ":" + nv, true);
+                if (map.extra != null && !declares(text, map.extra.newGroup, map.extra.newArtifact)) {
+                    // same configuration as the replaced dependency, on a line of its own
+                    int lineStart = text.lastIndexOf('\n', m.start()) + 1;
+                    Matcher cfg = Pattern.compile("^(\\s*)(\\w+)").matcher(text.substring(lineStart, m.start()));
+                    if (cfg.find()) {
+                        String coords = map.extra.newGroup + ":" + map.extra.newArtifact + ":"
+                                + map.extra.version(ctx.targetVersion);
+                        extraLine = cfg.group(1) + cfg.group(2) + (kotlin ? "(\"" + coords + "\")" : " '" + coords
+                                + "'");
+                    }
+                }
+                if (!replacement.equals(m.group(0)) || extraLine != null) {
+                    finding(Severity.INFO, lineOf(text, m.start()), g + ":" + a + ":" + v + " -> " + map.newGroup
+                            + ":" + map.newArtifact + ":" + nv + (extraLine != null ? " (+ " + map.extra.newArtifact
+                                    + ")" : ""), true);
+                }
             }
-            m.appendReplacement(sb, Matcher.quoteReplacement(replacement));
+            sb.append(text, last, m.start()).append(replacement);
+            last = m.end();
+            if (extraLine != null) {
+                int eol = text.indexOf('\n', m.end());
+                int end = eol < 0 ? text.length() : eol > 0 && text.charAt(eol - 1) == '\r' ? eol - 1 : eol;
+                sb.append(text, m.end(), end).append(sep).append(extraLine);
+                last = end;
+            }
         }
-        m.appendTail(sb);
+        sb.append(text.substring(last));
         return sb.toString();
     }
 

@@ -65,7 +65,14 @@ public final class DependencyMap {
         m("javax.servlet.jsp", "jsp-api", "jakarta.servlet.jsp", "jakarta.servlet.jsp-api", "3.1.1", "4.0.0");
         m("javax.el", "javax.el-api", "jakarta.el", "jakarta.el-api", "5.0.1", "6.0.0");
         m("javax.el", "el-api", "jakarta.el", "jakarta.el-api", "5.0.1", "6.0.0");
-        m("javax.websocket", "javax.websocket-api", "jakarta.websocket", "jakarta.websocket-api", "2.1.1", "2.2.0");
+        // since WebSocket 2.1 the API artifact holds only jakarta.websocket.server; jakarta.websocket is in the client
+        // API, which the API's pom declares as provided (so it is not inherited)
+        Mapping wsClient = new Mapping("", "", "jakarta.websocket", "jakarta.websocket-client-api", "2.1.1", "2.2.0",
+                null, null);
+        m("javax.websocket", "javax.websocket-api", "jakarta.websocket", "jakarta.websocket-api", "2.1.1", "2.2.0",
+                wsClient, "WebSocket 2.1 moved jakarta.websocket to jakarta.websocket-client-api");
+        m("jakarta.websocket", "jakarta.websocket-api", "jakarta.websocket", "jakarta.websocket-api", "2.1.1", "2.2.0",
+                wsClient, "WebSocket 2.1 moved jakarta.websocket to jakarta.websocket-client-api");
         m("javax.websocket", "javax.websocket-client-api", "jakarta.websocket", "jakarta.websocket-client-api",
                 "2.1.1", "2.2.0");
         m("javax.annotation", "javax.annotation-api", "jakarta.annotation", "jakarta.annotation-api", "2.1.1", "3.0.0");

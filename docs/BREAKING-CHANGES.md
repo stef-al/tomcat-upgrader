@@ -32,6 +32,10 @@ with security fixes but not released yet).
   `isRequestedSessionIdFromUrl`, `encodeUrl`/`encodeRedirectUrl`, `setStatus(int, String)`, `getValue`/`putValue`…,
   `ServletContext.getServlet(s)`/`log(Exception, String)`, `ServletRequest.getRealPath` and others. The tool scans
   the bytecode of every application against the API of the target line (A403) and fixes simple cases in source.
+- **Build dependencies** (P501): the `javax` API artifacts become their `jakarta` counterparts at the target's
+  specification versions. Since WebSocket 2.1 (10.1) `jakarta.websocket-api` holds only `jakarta.websocket.server`;
+  the `jakarta.websocket` package is in `jakarta.websocket-client-api`, which the API's pom declares `provided`, so a
+  build must declare it too. The tool adds it, also after OpenRewrite, whose recipes do not.
 - **Pages 3.1 / EL 5.0** (10.1): the deprecated `jakarta.servlet.jsp.el` evaluator API and
   `MethodExpression.isParmetersProvided()` are gone; `jsp:plugin` produces nothing and `ieClassId` was removed
   (A411, C137).

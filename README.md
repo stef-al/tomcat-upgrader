@@ -48,9 +48,8 @@ java -jar tomcat-upgrader-1.0.0-all.jar migrate --source /opt/tomcat9 --output /
 ## Build
 
 ```
-./build.sh          # needs a JDK 11+ and the Apache Tomcat migration tool jar, see the script header
-./build.sh test     # also runs the unit tests
-mvn package         # alternative Maven build, produces target/tomcat-upgrader-1.0.0-all.jar
+mvn package         # target/tomcat-upgrader-1.0.0-all.jar, after running the unit tests
+./build.sh [test]   # the same jar without Maven: needs a JDK 11+ and the migration tool jar (see the script)
 ```
 
 The tool runs on Java 11 or newer. The target Tomcat's Java (11 for 10.1, 17 for 11.0) is only needed for
@@ -117,9 +116,15 @@ java -jar tomcat-upgrader.jar verify --home /opt/tomcat11 --java-home /usr/lib/j
 ```
 
 The target distribution comes from `--target-home` (unpacked) or `--target-dist` (a `.tar.gz`/`.zip`), otherwise it
-is downloaded from the Apache mirrors and checked against the published SHA-512 (`--mirror`, `--cache-dir`,
-`--offline`). Applications are converted ahead of time by default; `--apps legacy` deploys them through
-`webapps-javaee` instead, `--apps copy` copies them unchanged, `--apps skip` leaves them out.
+is downloaded and checked against the SHA-512 that Apache publishes: current releases from dlcdn.apache.org (which
+also tells the tool the newest release of a line), older ones from archive.apache.org, with Maven Central as a last
+resort. `--mirror URL` puts another mirror first. Downloads are cached (`--cache-dir`, default
+`~/.cache/tomcat-upgrader`) and checked again on every use; `--offline` uses only the cache. Behind a proxy the tool
+uses `HTTPS_PROXY`/`NO_PROXY`, or Java's own settings (`java -Dhttps.proxyHost=… -Dhttps.proxyPort=… -jar …`) when
+those are given.
+
+Applications are converted ahead of time by default; `--apps legacy` deploys them through `webapps-javaee` instead,
+`--apps copy` copies them unchanged, `--apps skip` leaves them out.
 
 `--verify` copies the migrated base to a temporary directory, shifts every port by `--port-offset` (10000), starts
 Tomcat with the target Java, requests every application (and `--probe` paths), stops it and adds the results and
@@ -141,19 +146,26 @@ java -jar tomcat-upgrader.jar source --project ~/src/orders --output ~/src/order
 java -jar tomcat-upgrader.jar source --project ~/src/orders --output ~/src/orders-patch --target patch
 ```
 
-The built-in engine updates dependencies, plugins, the Java level and `tomcat.version`, converts `javax` references
-(all Jakarta EE packages), fixes simple removed-API calls and reports the rest. `--engine openrewrite` runs the
-OpenRewrite Jakarta EE and Spring Boot recipes through Maven or Gradle. For a minor upgrade of a Spring Boot project
-the embedded Tomcat is pinned with the `tomcat.version` property.
+The built-in engine updates dependencies, plugins, the Java level and `tomcat.version`, and converts `javax`
+references (all Jakarta EE packages). It fixes calls to removed Servlet methods where the receiver's type is clear from
+the same file (`HttpSession.getValue/putValue/removeValue`, `ServletRequest.getRealPath`,
+`ServletContext.log(Exception, String)`, `setStatus(int, String)`, `encodeUrl` …) and reports the rest with their
+lines. `--engine openrewrite` runs the OpenRewrite Jakarta EE and Spring Boot recipes through Maven or Gradle, using
+the newest plugin and recipe releases that resolve (pin them with `--openrewrite-maven-plugin`,
+`--openrewrite-gradle-plugin`, `--rewrite-migrate-java`, `--rewrite-spring`), and then adds what the recipes miss (the
+WebSocket client API that WebSocket 2.1 split off). `--run-build` builds the result and reports the compiler errors.
+For Spring Boot projects on the target line the embedded Tomcat is pinned to the target release with the
+`tomcat.version` property.
 
 ### Spring Boot executable jars: `springboot`
 
 ```
-java -jar tomcat-upgrader.jar springboot --jar orders.jar --target 10.1.62 --output orders-patched.jar
+java -jar tomcat-upgrader.jar springboot --jar orders.jar --output orders-patched.jar
 ```
 
-Within the embedded line the Tomcat jars are replaced (from Maven Central, checked against the published SHA-1, or
-from `--embed-jars-dir`). Moving to another line requires a Spring Boot upgrade in source.
+The embedded Tomcat jars are replaced with a newer release of the same line: by default the newest one, or the one
+given with `--target`. They come from Maven Central, checked against its SHA-512 (SHA-1 for old artifacts), or from
+`--embed-jars-dir`. Moving to another line requires a Spring Boot upgrade in source.
 
 ### Containers: `container`
 
@@ -213,7 +225,7 @@ Exit codes: `0` done, `2` done with open errors, `1` failure, `64` usage error.
 | `--java-home JDK` | Java the new instance runs on (checks JVM options, used by `--verify`) |
 | `--layout auto\|tarball\|debian\|rpm\|windows\|docker` | override layout detection |
 | `--apps convert\|legacy\|copy\|skip` | how applications are handled (default `convert`) |
-| `--profile tomcat\|ee` | migration tool profile (`ee` is the default for source projects) |
+| `--profile tomcat\|ee\|servlet` | which `javax` packages to convert: Tomcat's specifications, all of Java EE, or only Servlet (`ee` is the default for source projects; `servlet` needs migration tool 1.0.9 or newer; the Maven build bundles 1.0.13) |
 | `--preserve-behavior` | pin old defaults where possible |
 | `--include-stock-apps` | keep bundled webapps the old installation did not have |
 | `--windows-service-export FILE`, `--service-name NAME` | procrun settings and the new service name |
@@ -225,28 +237,33 @@ Exit codes: `0` done, `2` done with open errors, `1` failure, `64` usage error.
 | `--no-jvm-probe` | do not start the target JVM to check unknown options |
 | `--quiet`, `--verbose` | console output |
 | `--project DIR`, `--in-place`, `--engine builtin\|openrewrite`, `--run-build`, `--spring-boot-version X`, `--update-taglib-uris` | source projects |
+| `--openrewrite-maven-plugin V`, `--openrewrite-gradle-plugin V`, `--rewrite-migrate-java V`, `--rewrite-spring V` | OpenRewrite versions (default: the newest that resolve) |
 | `--jar FILE`, `--embed-jars-dir DIR` | Spring Boot jars |
 | `--dockerfile FILE`, `--context DIR`, `--k8s FILE\|DIR`, `--docker-java N` | containers |
 
 ## Testing
 
-- **Unit tests**: `./build.sh test` (JUnit 5).
-- **Not yet exercised end to end**: downloads from the Apache mirrors and Maven Central (the suite uses local
-  distributions), the Maven build (`build.sh` is the tested build), the OpenRewrite engine, and a real Windows host.
+- **Unit tests**: run by `mvn package` (or `./build.sh test`), JUnit 5.
 - **End-to-end**: `src/test/e2e/run-e2e.sh WORK_DIR` builds synthetic, heavily customized installations (Tomcat 9
   tarball, Tomcat 10.1 with separate base and systemd unit, Debian package layout, Windows service, Docker and
   Kubernetes files, Maven/Gradle/Spring Boot projects, a Spring Boot jar) and migrates them, starting the results on
-  real distributions and probing every test application. It needs `TC9_HOME`, `TC101_HOME`, `TC11_HOME` (and
-  `TC9_NEW_HOME`, `TC101_NEW_HOME` for the minor-upgrade scenarios). Without network access the scripts in
+  official Apache distributions and probing every test application. It needs `TC9_HOME`, `TC101_HOME`, `TC11_HOME`
+  (and `TC9_NEW_HOME`, `TC101_NEW_HOME` for the minor-upgrade scenarios). Without network access the scripts in
   [tools/dev](tools/dev/README.md) assemble such distributions.
+- **With network access** (`E2E_NETWORK=1`): downloads from the Apache mirrors (newest release, archive, cache,
+  offline mode, a corrupted cache entry), real Spring Boot 2.7, 3.3 and 4.0 applications built with Maven whose
+  embedded Tomcat is replaced from Maven Central and which are then run, and the migrated Maven, Gradle and Spring
+  Boot projects built with both engines: a build may only fail where the report asks for manual work.
 
 ## Limitations
 
 - Binary conversion with the migration tool is reliable for most applications, but frameworks with native Jakarta
   releases (Spring 6, Hibernate 6, Jersey 3 …) should be upgraded in source; the report says which.
-- Calls to removed APIs are found in compiled code but only simple cases are fixed automatically in source.
+- Calls to removed APIs are found in compiled code; in source only the cases listed above are fixed, the rest
+  (`SingleThreadModel`, `HttpSessionContext` …) need a developer.
 - Helm templates and Dockerfiles that build Tomcat from scratch are reported, not rewritten.
-- Windows services are migrated from a registry export; the generated script is run by an administrator.
+- Windows services are migrated from a registry export; the generated script is run by an administrator. The
+  Windows layout, the Windows zip download and the service migration are tested on Linux only.
 - The rules cover Tomcat releases up to 9.0.124, 10.1.62 and 11.0.29; newer releases work but their changes are
   not yet in the rules (regenerate the data with `tools/data`).
 

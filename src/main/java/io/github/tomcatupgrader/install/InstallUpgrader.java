@@ -176,14 +176,16 @@ public final class InstallUpgrader {
         if (o.targetVersion != null) {
             String wanted = o.targetVersion.trim().toLowerCase(java.util.Locale.ROOT);
             // "--target patch": newest release of the line already installed (a minor upgrade)
-            TomcatVersion requested = wanted.equals("patch") || wanted.equals("minor") || wanted.equals("latest-patch")
-                    ? dist.resolveVersion(ctx.sourceVersion.line()) : dist.resolveVersion(o.targetVersion);
-            if (tv != null && !tv.equals(requested) && o.targetVersion.split("\\.").length >= 3) {
-                throw new IllegalArgumentException("--target " + requested + " does not match the provided "
-                        + "distribution (" + tv + ")");
-            }
-            if (tv == null) {
-                tv = requested;
+            boolean patch = wanted.equals("patch") || wanted.equals("minor") || wanted.equals("latest-patch");
+            if (tv != null) {
+                // a distribution was provided: the request only has to agree with it
+                String line = patch ? ctx.sourceVersion.line() : Distribution.lineOf(wanted);
+                if (line != null ? !tv.line().equals(line) : !tv.equals(TomcatVersion.parse(o.targetVersion.trim()))) {
+                    throw new IllegalArgumentException("--target " + o.targetVersion + " does not match the provided "
+                            + "distribution (" + tv + ")");
+                }
+            } else {
+                tv = dist.resolveVersion(patch ? ctx.sourceVersion.line() : o.targetVersion);
             }
         }
         if (tv == null) {

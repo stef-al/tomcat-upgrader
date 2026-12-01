@@ -3,14 +3,9 @@ package io.github.tomcatupgrader.springboot;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Enumeration;
@@ -29,7 +24,9 @@ import io.github.tomcatupgrader.core.Finding.Severity;
 import io.github.tomcatupgrader.core.MigrationContext;
 import io.github.tomcatupgrader.core.TomcatVersion;
 import io.github.tomcatupgrader.rules.Rules;
+import io.github.tomcatupgrader.stock.Distribution;
 import io.github.tomcatupgrader.util.FileUtil;
+import io.github.tomcatupgrader.util.Http;
 import io.github.tomcatupgrader.util.Log;
 
 /**
@@ -101,7 +98,14 @@ public final class SpringBootJarTool {
             return;
         }
         TomcatVersion embedded = TomcatVersion.parse(info.embeddedTomcat);
+        ctx.sourceVersion = embedded;
+        if (ctx.targetVersion == null) {
+            // --target patch (the default): the newest release of the embedded line
+            ctx.targetVersion = new Distribution(ctx.options.cacheDir, ctx.options.mirror, ctx.options.offline, true)
+                    .resolveVersion(embedded.line());
+        }
         TomcatVersion target = ctx.targetVersion;
+        ctx.report.meta("Target version", target);
         if (embedded.line().equals(target.line()) && embedded.compareTo(target) < 0) {
             io.github.tomcatupgrader.security.SecurityFindings.report(ctx, embedded, target, label);
         } else if (embedded.compareTo(target) >= 0) {
@@ -159,33 +163,32 @@ public final class SpringBootJarTool {
             throw new IOException("Offline: pass --embed-jars-dir with " + name);
         }
         String base = "https://repo.maven.apache.org/maven2/org/apache/tomcat/embed/" + artifact + "/" + version + "/";
-        HttpClient http = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NORMAL)
-                .connectTimeout(Duration.ofSeconds(20)).build();
+        byte[] jar;
         try {
             Log.info("Downloading %s", base + name);
-            HttpResponse<byte[]> jar = http.send(HttpRequest.newBuilder(URI.create(base + name)).build(),
-                    HttpResponse.BodyHandlers.ofByteArray());
-            HttpResponse<String> sha = http.send(HttpRequest.newBuilder(URI.create(base + name + ".sha1")).build(),
-                    HttpResponse.BodyHandlers.ofString());
-            if (jar.statusCode() != 200 || sha.statusCode() != 200) {
-                throw new IOException("Download of " + name + " failed (HTTP " + jar.statusCode() + ")");
-            }
-            String expected = sha.body().trim().split("\\s+")[0];
-            MessageDigest md = MessageDigest.getInstance("SHA-1");
-            StringBuilder hex = new StringBuilder();
-            for (byte b : md.digest(jar.body())) {
-                hex.append(String.format("%02x", b));
-            }
-            if (!hex.toString().equalsIgnoreCase(expected)) {
-                throw new IOException("Checksum mismatch for " + name);
-            }
-            return jar.body();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IOException(e);
-        } catch (java.security.NoSuchAlgorithmException e) {
-            throw new IOException(e);
+            jar = Http.getBytes(base + name, Duration.ofMinutes(5));
+        } catch (IOException e) {
+            throw new IOException("Could not download " + name + " from Maven Central (" + e.getMessage()
+                    + "); if you are " + Http.PROXY_HINT + " (--embed-jars-dir)", e);
         }
+        // SHA-512 where Maven Central has it (all current Tomcat releases), SHA-1 for older artifacts
+        String[][] sums = {{"sha512", "SHA-512", "128"}, {"sha1", "SHA-1", "40"}};
+        for (String[] c : sums) {
+            String expected;
+            try {
+                expected = Http.checksumIn(Http.getString(base + name + "." + c[0], Duration.ofSeconds(60)),
+                        Integer.parseInt(c[2]));
+            } catch (IOException e) {
+                Log.debug("No %s for %s: %s", c[1], name, e.getMessage());
+                continue;
+            }
+            if (!Http.digest(c[1], jar).equalsIgnoreCase(expected)) {
+                throw new IOException(c[1] + " checksum mismatch for " + base + name);
+            }
+            Log.debug("%s verified with %s", name, c[1]);
+            return jar;
+        }
+        throw new IOException("No checksum published for " + base + name + "; pass --embed-jars-dir");
     }
 
     /**
