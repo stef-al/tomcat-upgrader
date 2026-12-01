@@ -25,6 +25,8 @@
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <maven.compiler.release>11</maven.compiler.release>
     <jakartaee-migration.version>1.0.13</jakartaee-migration.version>
+    <!-- reproducible jars: rebuilding unchanged sources gives a byte-identical dist/tomcat-upgrader.jar -->
+    <project.build.outputTimestamp>2026-12-01T00:00:00Z</project.build.outputTimestamp>
     <junit.version>5.11.4</junit.version>
     <main.class>io.github.tomcatupgrader.cli.Main</main.class>
   </properties>
@@ -122,6 +124,27 @@
                   <mainClass>${main.class}</mainClass>
                 </transformer>
               </transformers>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+      <plugin>
+        <!-- the jar is kept in the repository (dist/) so it can be downloaded without building -->
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-antrun-plugin</artifactId>
+        <version>3.1.0</version>
+        <executions>
+          <execution>
+            <id>dist</id>
+            <phase>package</phase>
+            <goals>
+              <goal>run</goal>
+            </goals>
+            <configuration>
+              <target>
+                <copy file="${project.build.directory}/${project.artifactId}-${project.version}-all.jar"
+                      tofile="${project.basedir}/dist/tomcat-upgrader.jar" preservelastmodified="true"/>
+              </target>
             </configuration>
           </execution>
         </executions>

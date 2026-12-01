@@ -14,9 +14,12 @@ and container images. It never changes what it reads: results go to a new direct
 separates what was changed automatically from what needs a person.
 
 ```
-java -jar tomcat-upgrader-1.0.0-all.jar migrate --source /opt/tomcat9 --output /opt/tomcat11 \
+java -jar tomcat-upgrader.jar migrate --source /opt/tomcat9 --output /opt/tomcat11 \
      --target 11.0 --java-home /usr/lib/jvm/java-21-openjdk --verify
 ```
+
+The current build is in this repository: [dist/tomcat-upgrader.jar](dist/tomcat-upgrader.jar) (Java 11 or newer, any
+operating system).
 
 ## Contents
 
@@ -48,9 +51,11 @@ java -jar tomcat-upgrader-1.0.0-all.jar migrate --source /opt/tomcat9 --output /
 ## Build
 
 ```
-mvn package         # target/tomcat-upgrader-1.0.0-all.jar, after running the unit tests
+mvn package         # runs the unit tests, writes target/tomcat-upgrader-1.0.0-all.jar and dist/tomcat-upgrader.jar
 ./build.sh [test]   # the same jar without Maven: needs a JDK 11+ and the migration tool jar (see the script)
 ```
+
+The Maven build is reproducible: rebuilding unchanged sources gives a byte-identical `dist/tomcat-upgrader.jar`.
 
 The tool runs on Java 11 or newer. The target Tomcat's Java (11 for 10.1, 17 for 11.0) is only needed for
 verification and is given with `--java-home`.
