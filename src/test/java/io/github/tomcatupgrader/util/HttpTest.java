@@ -34,6 +34,16 @@ class HttpTest {
     }
 
     @Test
+    void busyServersAreAskedAgainAfterAPause() {
+        assertEquals(2, Http.retryAfter(null, 1));
+        assertEquals(4, Http.retryAfter(null, 2));
+        assertEquals(7, Http.retryAfter(" 7 ", 1));
+        assertEquals(30, Http.retryAfter("3600", 1), "a long Retry-After is capped");
+        assertEquals(1, Http.retryAfter("0", 1));
+        assertEquals(4, Http.retryAfter("Wed, 21 Oct 2026 07:28:00 GMT", 2));
+    }
+
+    @Test
     void lowerCaseVariablesAndDefaults() {
         ProxySelector ps = Http.fromEnvironment(Map.of("https_proxy", "proxy:8080"));
         assertNotNull(ps);

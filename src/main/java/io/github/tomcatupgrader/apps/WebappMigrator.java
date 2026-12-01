@@ -45,9 +45,12 @@ public final class WebappMigrator {
         public String engine;
         public String name;
         public String appBase;
+        /** The legacyAppBase of the new Host, relative to the new CATALINA_BASE. */
         public String legacyAppBase;
         public Path srcAppBase;
         public Path outAppBase;
+        public Path srcLegacyAppBase;
+        public Path outLegacyAppBase;
         public Path srcXmlBase;
     }
 
@@ -93,24 +96,43 @@ public final class WebappMigrator {
                 hi.engine = engine.attr("name", "Catalina");
                 hi.name = h.attr("name", "localhost");
                 hi.appBase = ctx.resolve(h.attr("appBase", "webapps"));
-                hi.legacyAppBase = ctx.resolve(h.attr("legacyAppBase", "webapps-javaee"));
                 Path ab = Paths.get(hi.appBase);
-                hi.srcAppBase = ab.isAbsolute() ? ab : srcBase.resolve(hi.appBase);
-                hi.outAppBase = ab.isAbsolute() ? outBase.resolve("appbase-" + hi.name) : outBase.resolve(hi.appBase);
+                hi.srcAppBase = ab.isAbsolute() ? ab : srcBase.resolve(hi.appBase).normalize();
+                hi.outAppBase = outBase.resolve(outside(ab) ? "appbase-" + hi.name : hi.appBase).normalize();
                 String xmlBase = h.attr("xmlBase");
                 hi.srcXmlBase = xmlBase != null ? srcBase.resolve(ctx.resolve(xmlBase))
                         : srcConf.resolve(hi.engine).resolve(hi.name);
-                if (ab.isAbsolute()) {
-                    ctx.add(Rules.APP_EXTERNAL.finding(Severity.WARNING).file("conf/server.xml").message("Host "
-                            + hi.name + " uses appBase " + hi.appBase + " outside CATALINA_BASE; migrated applications "
-                            + "are written to " + hi.outAppBase + " and the Host appBase is updated").build());
-                    pendingXmlPatches.computeIfAbsent(outConf.resolve("server.xml"), k -> new LinkedHashMap<>())
-                            .put("Host[name=" + hi.name + "]@appBase", hi.outAppBase.toString());
+                if (outside(ab)) {
+                    relocate(hi, "appBase", hi.appBase, "appbase-" + hi.name, hi.outAppBase, "migrated applications");
+                }
+                // Tomcat 10 and later deploy javax applications from here, converting them first
+                String legacy = ctx.resolve(h.attr("legacyAppBase", "webapps-javaee"));
+                Path lb = Paths.get(legacy);
+                hi.srcLegacyAppBase = lb.isAbsolute() ? lb : srcBase.resolve(legacy).normalize();
+                hi.legacyAppBase = outside(lb) ? "webapps-javaee-" + hi.name : legacy;
+                hi.outLegacyAppBase = outBase.resolve(hi.legacyAppBase).normalize();
+                if (outside(lb)) {
+                    relocate(hi, "legacyAppBase", legacy, hi.legacyAppBase, hi.outLegacyAppBase,
+                            "applications for conversion at deployment");
                 }
                 out.add(hi);
             }
         }
         return out;
+    }
+
+    /** An app base outside CATALINA_BASE: the migration must not write there, nor the new Host deploy from there. */
+    private static boolean outside(Path appBase) {
+        return appBase.isAbsolute() || appBase.normalize().startsWith("..");
+    }
+
+    /** Points the attribute of the new Host to a directory of the new CATALINA_BASE instead of one outside it. */
+    private void relocate(HostInfo hi, String attribute, String old, String relocated, Path out, String what) {
+        ctx.add(Rules.APP_EXTERNAL.finding(Severity.WARNING).file("conf/server.xml").message("Host " + hi.name
+                + " uses " + attribute + " " + old + " outside CATALINA_BASE; " + what + " are written to " + out
+                + " and the Host " + attribute + " becomes " + relocated).build());
+        pendingXmlPatches.computeIfAbsent(outConf.resolve("server.xml"), k -> new LinkedHashMap<>())
+                .put("Host[name=" + hi.name + "]@" + attribute, relocated);
     }
 
     public List<AppEntry> apps(HostInfo h) throws IOException {
@@ -207,6 +229,7 @@ public final class WebappMigrator {
                     legacyUsed |= userApp(a);
                 }
             }
+            legacyUsed |= legacyApps(h);
             removeUnusedStockApps(h, present);
         }
         if (legacyUsed) {
@@ -402,7 +425,7 @@ public final class WebappMigrator {
                         + "and was copied unchanged; it cannot run on Tomcat " + ctx.targetVersion.line()).build());
             }
         } else if (mode == Options.AppsMode.LEGACY && !a.external) {
-            Path legacyDir = outBase.resolve(a.host.legacyAppBase).resolve(FileUtil.fileName(a.src));
+            Path legacyDir = a.host.outLegacyAppBase.resolve(FileUtil.fileName(a.src));
             // Tomcat converts only the namespace when it deploys the application: Tomcat's own changes (a removed
             // cookie processor in META-INF/context.xml, removed filters in WEB-INF/web.xml) are made here
             if (!ctx.options.dryRun) {
@@ -515,6 +538,59 @@ public final class WebappMigrator {
 
     private Path externalDir() {
         return ctx.options.externalAppsDir != null ? ctx.options.externalAppsDir : outBase.resolve("external-apps");
+    }
+
+    /**
+     * The applications a Tomcat 10 or later installation deploys from its legacy app base, converting them first: they
+     * go to the legacy app base of the new Host, with their descriptors migrated (Tomcat converts only the namespace).
+     * Returns true when any was carried over.
+     */
+    private boolean legacyApps(HostInfo h) throws IOException {
+        if (ctx.sourceVersion == null || !ctx.sourceVersion.isJakarta() || !Files.isDirectory(h.srcLegacyAppBase)
+                || h.srcLegacyAppBase.equals(h.srcAppBase)) {
+            return false;
+        }
+        boolean placed = false;
+        for (Path p : FileUtil.list(h.srcLegacyAppBase)) {
+            String fn = FileUtil.fileName(p);
+            if (fn.startsWith(".") || !(Files.isDirectory(p) || fn.toLowerCase(java.util.Locale.ROOT).endsWith(".war"))) {
+                continue;
+            }
+            AppEntry a = new AppEntry();
+            a.host = h;
+            a.name = Files.isDirectory(p) ? fn : fn.substring(0, fn.length() - 4);
+            a.src = p;
+            a.contextPath = contextPath(a.name);
+            Report.AppSummary sum = summary(a, Files.isDirectory(p) ? "dir" : "war");
+            String label = p.startsWith(srcBase) ? FileUtil.rel(srcBase, p) : p.toString();
+            Log.info("    application %s (%s, converted by Tomcat at deployment)", a.name, label);
+            ArchiveScanner.Result scan = new ArchiveScanner(Namespaces.profile(ctx.options.profile)).scan(p);
+            analyzer.analyze(scan, label, false, sum);
+            Options.AppsMode mode = ctx.options.appsMode;
+            if (mode == Options.AppsMode.SKIP) {
+                sum.action = "skipped (--apps skip)";
+                ctx.report.addApp(sum);
+                continue;
+            }
+            Path dest = h.outLegacyAppBase.resolve(fn);
+            boolean descriptors = mode != Options.AppsMode.COPY;
+            if (!ctx.options.dryRun) {
+                copy(p, dest);
+                if (descriptors) {
+                    converter.migrateDescriptors(dest, label);
+                }
+            } else if (descriptors) {
+                converter.planDescriptors(p, label, false);
+            }
+            sum.action = "kept in " + h.legacyAppBase + " for conversion at deployment";
+            sum.output = dest.toString();
+            ctx.add(Rules.APP_CONVERTED.finding(Severity.INFO).file(label).fixed(true).message("Carried over to "
+                    + h.legacyAppBase + "/" + (descriptors ? " with its descriptors migrated" : " unchanged (--apps copy)")
+                    + "; Tomcat converts it to jakarta when deploying").build());
+            ctx.report.addApp(sum);
+            placed = true;
+        }
+        return placed;
     }
 
     private static void copy(Path src, Path dest) throws IOException {

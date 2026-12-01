@@ -60,14 +60,16 @@ class ArchivesTest {
         tar(raw, "apache-tomcat-11.0.29/", "", '5');
         tar(raw, "apache-tomcat-11.0.29/lib/catalina.jar", "jar", '0');
         tar(raw, "apache-tomcat-11.0.29/webapps/ROOT/index.jsp", "<html/>", '0');
+        tar(raw, "apache-tomcat-11.0.29/webapps/docs", "", '5');
         raw.write(new byte[1024]);
         try (OutputStream os = Files.newOutputStream(archive); GZIPOutputStream gz = new GZIPOutputStream(os)) {
             gz.write(raw.toByteArray());
         }
-        assertEquals(List.of("lib/catalina.jar", "webapps/ROOT/index.jsp"), Archives.entries(archive));
+        assertEquals(List.of("lib/catalina.jar", "webapps/ROOT/index.jsp", "webapps/docs/"), Archives.entries(archive));
         Path dest = temp.resolve("x");
         Archives.extract(archive, dest);
         assertEquals("<html/>", Files.readString(dest.resolve("apache-tomcat-11.0.29/webapps/ROOT/index.jsp")));
+        assertTrue(Files.isDirectory(dest.resolve("apache-tomcat-11.0.29/webapps/docs")), "empty directories too");
         assertEquals("jar", Files.readString(dest.resolve("apache-tomcat-11.0.29/lib/catalina.jar")));
     }
 
@@ -81,7 +83,6 @@ class ArchivesTest {
             }
         }
         List<String> entries = Archives.entries(archive);
-        assertTrue(entries.contains("webapps/docs/index.html"), entries.toString());
-        assertTrue(entries.contains("lib/catalina.jar"), entries.toString());
+        assertEquals(List.of("lib/catalina.jar", "webapps/docs/index.html"), entries);
     }
 }

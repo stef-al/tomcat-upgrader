@@ -4,7 +4,6 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashSet;
-import java.util.List;
 import java.util.Set;
 
 import io.github.tomcatupgrader.core.TomcatVersion;
@@ -22,32 +21,36 @@ public final class TargetContents {
     static final Set<String> RELEASE_WEBAPPS = Set.of("ROOT", "docs", "examples", "host-manager", "manager");
 
     private final Path home;
-    private final Set<String> entries;
+    private final Set<String> files;
+    private final Set<String> directories;
     private final TomcatVersion release;
 
-    private TargetContents(Path home, Set<String> entries, TomcatVersion release) {
+    private TargetContents(Path home, Set<String> files, Set<String> directories, TomcatVersion release) {
         this.home = home;
-        this.entries = entries;
+        this.files = files;
+        this.directories = directories;
         this.release = release;
     }
 
     /** {@code targetHome} or {@code targetDist} when given, else the release {@code version} to be downloaded. */
     public static TargetContents of(Path targetHome, Path targetDist, TomcatVersion version) throws IOException {
         if (targetHome != null) {
-            return new TargetContents(targetHome, null, null);
+            return new TargetContents(targetHome, null, null, null);
         }
         if (targetDist != null) {
-            List<String> names = Archives.entries(targetDist);
-            Set<String> all = new HashSet<>();
-            for (String n : names) {
-                // directories are implied by the files inside them
-                for (String p = n; !p.isEmpty(); p = p.contains("/") ? p.substring(0, p.lastIndexOf('/')) : "") {
-                    all.add(p);
+            Set<String> files = new HashSet<>();
+            Set<String> directories = new HashSet<>();
+            for (String n : Archives.entries(targetDist)) {
+                // a directory is listed by its own entry, empty or not, and by the entries inside it
+                String p = n.endsWith("/") ? n.substring(0, n.length() - 1) : n;
+                (n.endsWith("/") ? directories : files).add(p);
+                for (int i = p.lastIndexOf('/'); i > 0; i = p.lastIndexOf('/', i - 1)) {
+                    directories.add(p.substring(0, i));
                 }
             }
-            return new TargetContents(null, all, null);
+            return new TargetContents(null, files, directories, null);
         }
-        return new TargetContents(null, null, version);
+        return new TargetContents(null, null, null, version);
     }
 
     /** Whether the distribution has the directory {@code dir} ('/'-separated, relative to CATALINA_HOME). */
@@ -55,13 +58,8 @@ public final class TargetContents {
         if (home != null) {
             return Files.isDirectory(home.resolve(dir));
         }
-        if (entries != null) {
-            for (String e : entries) {
-                if (e.startsWith(dir + "/")) {
-                    return true;
-                }
-            }
-            return false;
+        if (directories != null) {
+            return directories.contains(dir);
         }
         return dir.startsWith("webapps/") && RELEASE_WEBAPPS.contains(dir.substring("webapps/".length()));
     }
@@ -74,9 +72,9 @@ public final class TargetContents {
         if (home != null) {
             return hasMigrationTool(home.resolve("lib"));
         }
-        if (entries != null) {
-            for (String e : entries) {
-                if (e.startsWith("lib/") && isMigrationTool(e.substring(4))) {
+        if (files != null) {
+            for (String f : files) {
+                if (f.startsWith("lib/") && isMigrationTool(f.substring(4))) {
                     return true;
                 }
             }

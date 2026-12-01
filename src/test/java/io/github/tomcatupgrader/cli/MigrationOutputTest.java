@@ -210,6 +210,78 @@ class MigrationOutputTest {
     }
 
     @Test
+    void anAbsoluteLegacyAppBaseMovesIntoTheNewBase() throws IOException {
+        Path staging = Files.createDirectories(temp.resolve("staging"));
+        Path home = write("tomcat9/conf/server.xml", SERVER_XML.replace("appBase=\"webapps\"",
+                "appBase=\"webapps\" legacyAppBase=\"" + staging + "\"")).getParent().getParent();
+        write("tomcat9/bin/catalina.sh", "");
+        javaxApp("tomcat9/webapps/shop");
+        Path output = temp.resolve("migrated");
+        String[] options = {"--source", home.toString(), "--source-version", "9.0.85", "--target-home",
+            fakeTomcat("tomcat11", "11.0.29").toString(), "--apps", "legacy", "--output", output.toString()};
+        int planned = run(with("analyze", options));
+        List<String> plan = findings();
+        assertTrue(plan.contains("A415 WARNING false \"conf/server.xml\""), plan.toString());
+        assertEquals(planned, run(with("migrate", options)));
+        assertEquals(plan, findings());
+        assertEquals(List.of(""), snapshot(staging), "nothing is written outside the output");
+        assertTrue(Files.readString(output.resolve("conf/server.xml"))
+                .contains("legacyAppBase=\"webapps-javaee-localhost\""));
+        assertTrue(Files.isRegularFile(output.resolve("webapps-javaee-localhost/shop/index.jsp")));
+    }
+
+    @Test
+    void anAppBaseOutsideTheBaseMovesIntoTheNewBase() throws IOException {
+        Path base = write("tomcat9/conf/server.xml", SERVER_XML.replace("appBase=\"webapps\"",
+                "appBase=\"../apps\"")).getParent().getParent();
+        write("tomcat9/bin/catalina.sh", "");
+        write("apps/static/index.html", "static");
+        List<String> apps = snapshot(temp.resolve("apps"));
+        Path output = temp.resolve("migrated");
+        String[] options = {"--source", base.toString(), "--source-version", "9.0.85", "--target-home",
+            fakeTomcat("tomcat11", "11.0.29").toString(), "--output", output.toString()};
+        int planned = run(with("analyze", options));
+        List<String> plan = findings();
+        assertEquals(planned, run(with("migrate", options)));
+        assertEquals(plan, findings());
+        assertEquals(apps, snapshot(temp.resolve("apps")));
+        assertTrue(Files.readString(output.resolve("conf/server.xml")).contains("appBase=\"appbase-localhost\""));
+        assertEquals("static", Files.readString(output.resolve("appbase-localhost/static/index.html")));
+    }
+
+    @Test
+    void applicationsInALegacyAppBaseAreCarriedOver() throws IOException {
+        Path home = write("tomcat101/bin/catalina.sh", "").getParent().getParent();
+        Path base = write("base/conf/server.xml", SERVER_XML).getParent().getParent();
+        javaxApp("base/webapps-javaee/shop");
+        Path output = temp.resolve("migrated");
+        String[] options = {"--source", home.toString(), "--source-base", base.toString(), "--source-version",
+            "10.1.20", "--target-home", fakeTomcat("tomcat11", "11.0.29").toString(), "--output", output.toString()};
+        int planned = run(with("analyze", options));
+        List<String> plan = findings();
+        assertTrue(plan.contains("A401 INFO true \"webapps-javaee/shop\""), plan.toString());
+        assertTrue(plan.contains("C114 WARNING true \"webapps-javaee/shop!/META-INF/context.xml\""), plan.toString());
+        assertEquals(planned, run(with("migrate", options)));
+        assertEquals(plan, findings());
+        assertFalse(active(Files.readString(output.resolve("webapps-javaee/shop/META-INF/context.xml")))
+                .contains("LegacyCookieProcessor"));
+    }
+
+    @Test
+    @EnabledOnOs({OS.LINUX, OS.MAC})
+    void anUnreadableProjectDirectoryFailsTheSourceMigration() throws IOException {
+        Path project = write("shop/pom.xml", "<project/>").getParent();
+        Path resources = write("shop/src/main/resources/app.properties", "k=v").getParent();
+        Files.setPosixFilePermissions(resources, java.util.Set.of());
+        try {
+            org.junit.jupiter.api.Assumptions.assumeFalse(Files.isReadable(resources), "needs a user without root rights");
+            assertEquals(1, run("source", "--project", project.toString(), "--output", temp.resolve("copy").toString()));
+        } finally {
+            Files.setPosixFilePermissions(resources, java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"));
+        }
+    }
+
+    @Test
     void homeScriptsOfASharedHomeGoToTheNewBase() throws IOException {
         Path home = write("tomcat9/bin/setenv.sh", "CATALINA_OPTS=\"-Xmx512m\"\n").getParent().getParent();
         write("tomcat9/bin/catalina.sh", "");
@@ -235,6 +307,8 @@ class MigrationOutputTest {
             z.putNextEntry(new ZipEntry("apache-tomcat-11.0.29/webapps/ROOT/index.html"));
             z.write("stock".getBytes(StandardCharsets.UTF_8));
             z.closeEntry();
+            z.putNextEntry(new ZipEntry("apache-tomcat-11.0.29/webapps/docs/"));
+            z.closeEntry();
             z.putNextEntry(new ZipEntry("apache-tomcat-11.0.29/lib/catalina.jar"));
             z.write(Files.readAllBytes(fakeTomcat("tomcat11", "11.0.29").resolve("lib/catalina.jar")));
             z.closeEntry();
@@ -245,7 +319,8 @@ class MigrationOutputTest {
         int planned = run(with("analyze", options));
         List<String> plan = findings();
         assertTrue(plan.contains("C141 INFO true \"webapps/ROOT\""), plan.toString());
-        assertFalse(plan.toString().contains("webapps/docs"), "the trimmed distribution has no docs: " + plan);
+        assertTrue(plan.contains("C141 INFO true \"webapps/docs\""), "an empty directory counts: " + plan);
+        assertFalse(plan.toString().contains("webapps/examples"), "the trimmed distribution has none: " + plan);
         assertEquals(planned, run(with("migrate", options)));
         assertEquals(plan, findings());
     }

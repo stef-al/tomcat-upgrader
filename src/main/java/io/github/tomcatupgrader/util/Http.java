@@ -98,13 +98,39 @@ public final class Http {
         return r.body();
     }
 
+    /** Tries for a request that the server answers with 429 (too many requests) or 503 (unavailable). */
+    private static final int ATTEMPTS = 3;
+
     private static <T> HttpResponse<T> send(String url, Duration timeout, HttpResponse.BodyHandler<T> body)
             throws IOException {
         try {
-            return client().send(HttpRequest.newBuilder(URI.create(url)).timeout(timeout).GET().build(), body);
+            for (int attempt = 1;; attempt++) {
+                HttpResponse<T> r = client().send(HttpRequest.newBuilder(URI.create(url)).timeout(timeout).GET()
+                        .build(), body);
+                if (r.statusCode() != 429 && r.statusCode() != 503 || attempt == ATTEMPTS) {
+                    return r;
+                }
+                long wait = retryAfter(r.headers().firstValue("Retry-After").orElse(null), attempt);
+                Log.info("HTTP %d for %s; trying again in %d s", r.statusCode(), url, wait);
+                Thread.sleep(wait * 1000);
+            }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IOException("Interrupted while downloading " + url, e);
+        }
+    }
+
+    /** Seconds to wait before the next try: the server's Retry-After in seconds, at most 30, else 2, 4, 8 ... */
+    static long retryAfter(String header, int attempt) {
+        long backoff = 2L << Math.min(attempt - 1, 4);
+        if (header == null) {
+            return backoff;
+        }
+        try {
+            return Math.max(1, Math.min(30, Long.parseLong(header.trim())));
+        } catch (NumberFormatException e) {
+            // an HTTP date: wait as without one
+            return backoff;
         }
     }
 

@@ -33,14 +33,16 @@ public final class Archives {
 
     /**
      * The names of the files and directories in a .tar.gz or .zip archive, without extracting it: '/'-separated,
-     * without a trailing '/', and relative to the single top-level directory when all entries are inside one.
+     * directories with a trailing '/', and relative to the single top-level directory when all entries are inside one.
      */
     public static List<String> entries(Path archive) throws IOException {
         String n = archive.getFileName().toString().toLowerCase(java.util.Locale.ROOT);
         List<String> names = new ArrayList<>();
         if (n.endsWith(".tar.gz") || n.endsWith(".tgz")) {
             readTarGz(archive, (name, type, mode, size, data) -> {
-                if (type == '0' || type == 0 || type == '1' || type == '2' || type == '5' || type == '7') {
+                if (type == '5') {
+                    names.add(name.endsWith("/") ? name : name + "/");
+                } else if (type == '0' || type == 0 || type == '1' || type == '2' || type == '7') {
                     names.add(name);
                 }
             });
@@ -58,9 +60,11 @@ public final class Archives {
         java.util.Set<String> tops = new java.util.HashSet<>();
         boolean nested = false;
         for (String name : names) {
-            String s = name.replace('\\', '/').replaceAll("^(\\./)+", "").replaceAll("/+$", "");
+            String s = name.replace('\\', '/').replaceAll("^(\\./)+", "");
+            boolean dir = s.endsWith("/");
+            s = s.replaceAll("/+$", "");
             if (!s.isEmpty()) {
-                out.add(s);
+                out.add(dir ? s + "/" : s);
                 tops.add(s.contains("/") ? s.substring(0, s.indexOf('/')) : s);
                 nested |= s.contains("/");
             }
@@ -70,8 +74,9 @@ public final class Archives {
         }
         List<String> inner = new ArrayList<>();
         for (String s : out) {
-            if (s.contains("/")) {
-                inner.add(s.substring(s.indexOf('/') + 1));
+            int slash = s.indexOf('/');
+            if (slash >= 0 && slash < s.length() - 1) {
+                inner.add(s.substring(slash + 1));
             }
         }
         return inner;

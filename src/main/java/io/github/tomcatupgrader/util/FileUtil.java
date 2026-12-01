@@ -168,17 +168,30 @@ public final class FileUtil {
      * so this runs before the first write into an output that {@code --force} reuses. Other links are left alone.
      */
     public static void requireNoLinksInto(Path output, List<Path> inputs) throws IOException {
+        requireNoLinksInto(output, inputs, true);
+    }
+
+    /** With {@code linkCounts} false, as on file systems without them (Windows): every output file may be a link. */
+    static void requireNoLinksInto(Path output, List<Path> inputs, boolean linkCounts) throws IOException {
         if (!Files.isDirectory(output)) {
             return;
         }
-        List<Path> real = new ArrayList<>();
+        java.util.Set<Path> found = new java.util.LinkedHashSet<>();
         for (Path in : inputs) {
             if (in != null && Files.exists(in)) {
-                real.add(in.toRealPath());
+                found.add(in.toRealPath());
             }
         }
-        // files of the output with more than one name, by file key: they may be hard links to input files
-        Map<Object, Path> shared = new HashMap<>();
+        // an input inside another one is checked with it
+        List<Path> real = new ArrayList<>();
+        for (Path in : found) {
+            if (found.stream().noneMatch(other -> !other.equals(in) && in.startsWith(other))) {
+                real.add(in);
+            }
+        }
+        // Output files that may be hard links, by size and modification time, which all names of a file share. A link
+        // count of one rules a file out; where there is no count (Windows), any file may have another name.
+        Map<List<Object>, List<Path>> candidates = new HashMap<>();
         Files.walkFileTree(output.toRealPath(), new SimpleFileVisitor<Path>() {
             @Override
             public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
@@ -192,45 +205,57 @@ public final class FileUtil {
                                     + "separate output path.");
                         }
                     }
-                } else if (attrs.isRegularFile() && attrs.fileKey() != null && linkCount(file) > 1) {
-                    shared.put(attrs.fileKey(), file);
+                } else if (attrs.isRegularFile() && (!linkCounts || linkCount(file) != 1)) {
+                    candidates.computeIfAbsent(List.of(attrs.size(), attrs.lastModifiedTime()), k -> new ArrayList<>())
+                            .add(file);
                 }
                 return FileVisitResult.CONTINUE;
             }
 
             @Override
-            public FileVisitResult visitFileFailed(Path file, IOException exc) {
-                return FileVisitResult.CONTINUE;
+            public FileVisitResult visitFileFailed(Path file, IOException exc) throws IOException {
+                // what cannot be read cannot be checked, and the command would write there
+                throw new IOException("Cannot check the existing output " + output + " for links into the input: "
+                        + (exc instanceof java.nio.file.AccessDeniedException ? "permission denied: " + file
+                                : exc.getMessage()), exc);
             }
         });
-        if (shared.isEmpty()) {
+        if (candidates.isEmpty()) {
             return;
         }
         for (Path in : real) {
             Files.walkFileTree(in, new SimpleFileVisitor<Path>() {
                 @Override
-                public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
-                    Path alias = attrs.fileKey() == null ? null : shared.get(attrs.fileKey());
-                    if (alias != null) {
-                        throw new IllegalArgumentException("Output file " + alias + " is a hard link to the input "
-                                + file + ". Remove it or choose a separate output path.");
+                public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                    List<Path> same = attrs.isRegularFile()
+                            ? candidates.get(List.of(attrs.size(), attrs.lastModifiedTime())) : null;
+                    if (same != null) {
+                        for (Path alias : same) {
+                            if (Files.isSameFile(alias, file)) {
+                                throw new IllegalArgumentException("Output file " + alias + " is a hard link to the "
+                                        + "input " + file + ". Remove it or choose a separate output path.");
+                            }
+                        }
                     }
                     return FileVisitResult.CONTINUE;
                 }
 
                 @Override
                 public FileVisitResult visitFileFailed(Path file, IOException exc) {
+                    // the command does not read what it cannot read either
+                    Log.debug("Not checked for hard links: %s (%s)", file, exc.getMessage());
                     return FileVisitResult.CONTINUE;
                 }
             });
         }
     }
 
+    /** The number of names of {@code file}, or 0 where the file system does not tell. */
     private static int linkCount(Path file) {
         try {
             return ((Number) Files.getAttribute(file, "unix:nlink", LinkOption.NOFOLLOW_LINKS)).intValue();
         } catch (UnsupportedOperationException | IllegalArgumentException | IOException e) {
-            return 1;
+            return 0;
         }
     }
 
@@ -278,9 +303,9 @@ public final class FileUtil {
             }
 
             @Override
-            public FileVisitResult visitFileFailed(Path file, IOException exc) {
-                Log.warn("Cannot read %s: %s", file, exc.getMessage());
-                return FileVisitResult.CONTINUE;
+            public FileVisitResult visitFileFailed(Path file, IOException exc) throws IOException {
+                // leaving out what cannot be read would make an incomplete copy look complete
+                throw exc;
             }
         });
     }

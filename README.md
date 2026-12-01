@@ -133,7 +133,11 @@ those are given.
 Applications are converted ahead of time by default; `--apps legacy` deploys them through `webapps-javaee` instead,
 `--apps copy` copies them unchanged, `--apps skip` leaves them out. In `webapps-javaee` Tomcat converts only the
 namespace, so the tool still migrates the descriptors inside the applications, and adds the Apache migration tool to
-`lib/` when the target lacks it.
+`lib/` when the target lacks it. Applications that a Tomcat 10 or 11 installation already deploys from its legacy app
+base are carried over to the new one the same way.
+
+An `appBase` or `legacyAppBase` outside CATALINA_BASE (absolute, or reaching out with `..`) is not written to: the
+applications go to `appbase-<host>` or `webapps-javaee-<host>` in the new CATALINA_BASE, and the Host points there.
 
 A target CATALINA_HOME that serves a separate CATALINA_BASE (`--target-home` with `--source-base`), and a packaged one,
 is never written to: what would go there (jars and `setenv` scripts of the old CATALINA_HOME, the migration tool) goes
@@ -268,7 +272,8 @@ Exit codes: `0` done, `2` done with open errors, `1` failure, `64` usage error.
 
 Choose separate input and output paths. For directory copies, use a sibling directory or another location
 outside the input tree. This also applies with `--force`: an output it reuses must not contain a symbolic link that
-leads into an input, nor a hard link to an input file.
+leads into an input, nor a hard link to an input file. A file or directory that the tool cannot read makes the
+command fail rather than leaving it out of a copy.
 
 ## Testing
 

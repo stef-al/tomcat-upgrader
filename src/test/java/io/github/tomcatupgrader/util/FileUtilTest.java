@@ -97,6 +97,34 @@ class FileUtilTest {
     }
 
     @Test
+    @EnabledOnOs({OS.LINUX, OS.MAC})
+    void hardLinksAreFoundWithoutLinkCounts() throws IOException {
+        // as on Windows, where neither link counts nor file keys are available
+        Path pom = Files.writeString(Files.createDirectories(temp.resolve("project")).resolve("pom.xml"), "<project/>");
+        Path out = Files.createDirectories(temp.resolve("copy"));
+        Files.copy(pom, out.resolve("same-size-and-time.xml"), java.nio.file.StandardCopyOption.COPY_ATTRIBUTES);
+        FileUtil.requireNoLinksInto(out, List.of(pom.getParent()), false);
+        Files.createLink(out.resolve("pom.xml"), pom);
+        assertThrows(IllegalArgumentException.class,
+                () -> FileUtil.requireNoLinksInto(out, List.of(pom.getParent()), false));
+    }
+
+    @Test
+    @EnabledOnOs({OS.LINUX, OS.MAC})
+    void anUnreadableDirectoryFailsTheCopy() throws IOException {
+        Path in = Files.createDirectories(temp.resolve("project/src/main/resources"));
+        Files.writeString(in.resolve("app.properties"), "k=v");
+        Files.setPosixFilePermissions(in, java.util.Set.of());
+        try {
+            org.junit.jupiter.api.Assumptions.assumeFalse(Files.isReadable(in), "needs a user without root rights");
+            assertThrows(java.nio.file.AccessDeniedException.class,
+                    () -> FileUtil.copyTree(temp.resolve("project"), temp.resolve("copy")));
+        } finally {
+            Files.setPosixFilePermissions(in, java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"));
+        }
+    }
+
+    @Test
     void copyTreeLeavesOutSkippedDirectories() throws IOException {
         Path in = Files.createDirectories(temp.resolve("project/src"));
         Files.writeString(in.resolve("A.java"), "class A {}");

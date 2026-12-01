@@ -17,7 +17,8 @@
 #                                      its environment (default: TCU)
 #   MVN                                Maven command for building the Spring Boot applications (default: mvn)
 #
-# Scenarios: tarball101 tarball11 split11 legacy11 debian windows container source springboot minor9 minor101 opentext
+# Scenarios: tarball101 tarball11 split11 legacy11 legacy101 debian windows container source springboot minor9 minor101
+#            opentext
 #            (default: all)
 # Network scenarios: download springboot-real source-build (default with E2E_NETWORK=1)
 set -uo pipefail
@@ -37,7 +38,8 @@ if [ -z "${TCU:-}" ]; then
     [ -n "$JAR" ] || { echo "build the jar first (./build.sh)" >&2; exit 1; }
     TCU="java -jar $JAR"
 fi
-SCENARIOS=${*:-tarball101 tarball11 split11 legacy11 debian windows container source springboot minor9 minor101 opentext \
+SCENARIOS=${*:-tarball101 tarball11 split11 legacy11 legacy101 debian windows container source springboot minor9 minor101 \
+    opentext \
 ${E2E_NETWORK:+download springboot-real source-build}}
 TCU_NET=${TCU_NET:-$TCU}
 MVN=${MVN:-mvn}
@@ -251,6 +253,44 @@ if want legacy11; then
     check "GET /reports/db -> 200" has "$R" "GET /reports/db -> HTTP 200"
 fi
 
+if want legacy101; then
+    CURRENT=legacy101
+    echo "== $CURRENT: Tomcat 10.1 with javax applications in an absolute legacyAppBase -> 11.0"
+    O="$OUT/$CURRENT"
+    STAGING="$WORK/legacy-staging"
+    rm -rf "$STAGING" "$WORK/tc101-legacy-base"
+    mkdir -p "$STAGING"
+    cp "$FX/tc9-tarball/webapps/legacy-shop.war" "$STAGING/"
+    cp -a "$FX/tc101-base" "$WORK/tc101-legacy-base"
+    python3 -I - "$WORK/tc101-legacy-base/conf/server.xml" "$STAGING" <<'PY'
+import re, sys
+path, staging = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as f:
+    xml = f.read()
+xml, n = re.subn(r'(<Host\b[^>]*?name="localhost")', r'\1 legacyAppBase="' + staging + '"', xml, count=1)
+assert n == 1
+with open(path, "w", encoding="utf-8") as f:
+    f.write(xml)
+PY
+    STAGING_SUM=$(tree_sum "$STAGING")
+    HOME_SUM=$(tree_sum "$TC11_HOME")
+    plan "$O" --source "$FX/tc101-home" --source-base "$WORK/tc101-legacy-base" --target-home "$TC11_HOME" \
+        --java-home "$TARGET_JAVA"
+    tcu migrate --source "$FX/tc101-home" --source-base "$WORK/tc101-legacy-base" --output "$O" \
+        --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" --verify --probe /legacy-shop/hello
+    R="$O/upgrade-report/migration-report.md"
+    check "dry run planned exactly what the migration did" same_plan "$O"
+    check "old legacy app base unchanged" [ "$(tree_sum "$STAGING")" = "$STAGING_SUM" ]
+    check "shared CATALINA_HOME unchanged" [ "$(tree_sum "$TC11_HOME")" = "$HOME_SUM" ]
+    check "Host legacyAppBase moved into the new base" has "$O/conf/server.xml" \
+        'legacyAppBase="webapps-javaee-localhost"'
+    check "legacy application carried over" exists "$O/webapps-javaee-localhost/legacy-shop.war"
+    check "carried-over descriptors migrated" zip_lacks_active "$O/webapps-javaee-localhost/legacy-shop.war" \
+        "META-INF/context.xml" "LegacyCookieProcessor"
+    check "GET /legacy-shop/hello -> 200 (converted by Tomcat 11 at deployment)" has "$R" \
+        "GET /legacy-shop/hello -> HTTP 200"
+fi
+
 if want debian; then
     CURRENT=debian
     echo "== $CURRENT: Debian tomcat9 package layout -> tomcat10 (10.1)"
@@ -336,6 +376,25 @@ if want source; then
     tcu source --project "$FX/projects/gradle-war" --output "$OUT/gradle-war" --target 11.0
     check "gradle-war: dry run planned exactly what the migration did" same_findings \
         "$OUT/gradle-war-plan/migration-report.json" "$OUT/gradle-war-upgrade-report/migration-report.json"
+    # a project directory that cannot be read fails the migration instead of being left out (needs a user
+    # without root rights: root reads everything)
+    AS=""
+    if [ "$(id -u)" = 0 ] && command -v runuser > /dev/null; then AS="runuser -u nobody --"; fi
+    if [ "$(id -u)" != 0 ] || [ -n "$AS" ]; then
+        U="$WORK/unreadable"
+        rm -rf "$U"
+        mkdir -p "$U"
+        cp -a "$FX/projects/maven-war" "$U/project"
+        mkdir -p "$U/project/src/main/resources"
+        echo "greeting=hello" > "$U/project/src/main/resources/app.properties"
+        [ -n "$AS" ] && chown -R nobody "$U"
+        chmod 000 "$U/project/src/main/resources"
+        $AS "$TCU" source --project "$U/project" --output "$U/out" --target 11.0 > "$OUT/$CURRENT-unreadable.log" 2>&1
+        UNREADABLE_RC=$?
+        chmod 700 "$U/project/src/main/resources"
+        check "an unreadable project directory fails the migration (exit code $UNREADABLE_RC, expected 1)" \
+            [ "$UNREADABLE_RC" = 1 ]
+    fi
     check "gradle: jakarta servlet API" has "$OUT/gradle-war/build.gradle" "jakarta.servlet:jakarta.servlet-api:6.1.0"
     check "gradle: Java 17" has "$OUT/gradle-war/build.gradle" "sourceCompatibility = '17'"
     tcu source --project "$FX/projects/boot2" --output "$OUT/boot2" --target 11.0 --spring-boot-version 4.0.0
@@ -521,6 +580,7 @@ if want springboot-real; then
         (cd "$A/$n" && $MVN -B -q -ntp package -DskipTests) > "$OUT/$CURRENT-$n-build.log" 2>&1
         check "$n: application built with Maven" exists "$A/$n/target/hello-$n-1.0.jar"
         tcu springboot --jar "$A/$n/target/hello-$n-1.0.jar" --output "$A/$n/patched.jar" --report-dir "$A/$n/report"
+        cp "$OUT/$CURRENT.log" "$OUT/$CURRENT-$n-patch.log"
         R="$A/$n/report/migration-report.md"
         V=$(report_value "$R" "Target version")
         check "$n: embedded Tomcat replaced (newest of its line by default)" has "$OUT/$CURRENT.log" \
