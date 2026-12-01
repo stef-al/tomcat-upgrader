@@ -80,6 +80,32 @@ class MigrationOutputTest {
     private static final String FAILED_REQUEST_FILTER = "<web-app><filter><filter-name>f</filter-name><filter-class>"
             + "org.apache.catalina.filters.FailedRequestFilter</filter-class></filter></web-app>";
 
+    private static final String SERVER_XML = "<Server><Service name=\"Catalina\"><Engine name=\"Catalina\" "
+            + "defaultHost=\"localhost\"><Host name=\"localhost\" appBase=\"webapps\"/></Engine></Service></Server>";
+
+    /** A javax application: a JSP that uses the Servlet API and a context.xml with a processor Tomcat 11 removed. */
+    private void javaxApp(String dir) throws IOException {
+        write(dir + "/index.jsp", "<% javax.servlet.http.HttpServletRequest r = request; %>ok");
+        write(dir + "/META-INF/context.xml", "<Context><CookieProcessor "
+                + "className=\"org.apache.tomcat.util.http.LegacyCookieProcessor\"/></Context>");
+    }
+
+    /** Relative path and content of every file below {@code dir}, to show that nothing changed. */
+    private static List<String> snapshot(Path dir) throws IOException {
+        List<String> files = new ArrayList<>();
+        try (java.util.stream.Stream<Path> s = Files.walk(dir)) {
+            for (Path p : (Iterable<Path>) s.sorted()::iterator) {
+                files.add(dir.relativize(p) + (Files.isRegularFile(p)
+                        ? " " + java.util.Arrays.hashCode(Files.readAllBytes(p)) : ""));
+            }
+        }
+        return files;
+    }
+
+    private static String active(String xml) {
+        return xml.replaceAll("(?s)<!--.*?-->", "");
+    }
+
     @Test
     void sourcePreviewLeavesBuildFilesSourcesAndServiceNamesIntact() throws IOException {
         String oldPom = "<project><properties><maven.compiler.release>8</maven.compiler.release></properties></project>";
@@ -158,6 +184,153 @@ class MigrationOutputTest {
         assertEquals(0, run(with("convert", options)));
         assertEquals(plan, findings());
         assertEquals(FAILED_REQUEST_FILTER, Files.readString(app.resolve("WEB-INF/web.xml")));
+    }
+
+    @Test
+    void legacyApplicationsOnASharedHomeLeaveItUntouched() throws IOException {
+        Path home = write("tomcat9/bin/catalina.sh", "").getParent().getParent();
+        Path base = write("base/conf/server.xml", SERVER_XML).getParent().getParent();
+        javaxApp("base/webapps/shop");
+        Path target = fakeTomcat("tomcat11", "11.0.29");
+        List<String> before = snapshot(target);
+        Path output = temp.resolve("migrated");
+        String[] options = {"--source", home.toString(), "--source-base", base.toString(), "--source-version",
+            "9.0.85", "--target-home", target.toString(), "--apps", "legacy", "--output", output.toString()};
+        int planned = run(with("analyze", options));
+        List<String> plan = findings();
+        assertTrue(plan.contains("A401 INFO true \"lib/jakartaee-migration-shaded.jar\""), plan.toString());
+        assertTrue(plan.contains("C114 WARNING true \"webapps/shop!/META-INF/context.xml\""), plan.toString());
+
+        assertEquals(planned, run(with("migrate", options)));
+        assertEquals(plan, findings());
+        assertEquals(before, snapshot(target), "the shared CATALINA_HOME is not written to");
+        assertTrue(Files.isRegularFile(output.resolve("lib/jakartaee-migration-shaded.jar")));
+        assertFalse(active(Files.readString(output.resolve("webapps-javaee/shop/META-INF/context.xml")))
+                .contains("LegacyCookieProcessor"), "Tomcat converts only the namespace at deployment");
+    }
+
+    @Test
+    void homeScriptsOfASharedHomeGoToTheNewBase() throws IOException {
+        Path home = write("tomcat9/bin/setenv.sh", "CATALINA_OPTS=\"-Xmx512m\"\n").getParent().getParent();
+        write("tomcat9/bin/catalina.sh", "");
+        Path base = write("base/conf/server.xml", SERVER_XML).getParent().getParent();
+        Path target = fakeTomcat("tomcat11", "11.0.29");
+        List<String> before = snapshot(target);
+        Path output = temp.resolve("migrated");
+        assertEquals(0, run("migrate", "--source", home.toString(), "--source-base", base.toString(),
+                "--source-version", "9.0.85", "--target-home", target.toString(), "--output", output.toString()));
+        assertEquals(before, snapshot(target));
+        assertTrue(Files.readString(output.resolve("bin/setenv.sh")).contains("-Xmx512m"));
+    }
+
+    @Test
+    void dryRunReadsBundledApplicationsFromALocalDistribution() throws IOException {
+        Path home = write("tomcat9/bin/catalina.sh", "").getParent().getParent();
+        write("tomcat9/conf/server.xml", SERVER_XML);
+        write("tomcat9/webapps/shop/index.html", "shop");
+        Path dist = temp.resolve("apache-tomcat-11.0.29.zip");
+        try (OutputStream os = Files.newOutputStream(dist); ZipOutputStream z = new ZipOutputStream(os)) {
+            z.putNextEntry(new ZipEntry("apache-tomcat-11.0.29/bin/catalina.sh"));
+            z.closeEntry();
+            z.putNextEntry(new ZipEntry("apache-tomcat-11.0.29/webapps/ROOT/index.html"));
+            z.write("stock".getBytes(StandardCharsets.UTF_8));
+            z.closeEntry();
+            z.putNextEntry(new ZipEntry("apache-tomcat-11.0.29/lib/catalina.jar"));
+            z.write(Files.readAllBytes(fakeTomcat("tomcat11", "11.0.29").resolve("lib/catalina.jar")));
+            z.closeEntry();
+        }
+        Path output = temp.resolve("migrated");
+        String[] options = {"--source", home.toString(), "--source-version", "9.0.85", "--target-dist",
+            dist.toString(), "--output", output.toString()};
+        int planned = run(with("analyze", options));
+        List<String> plan = findings();
+        assertTrue(plan.contains("C141 INFO true \"webapps/ROOT\""), plan.toString());
+        assertFalse(plan.toString().contains("webapps/docs"), "the trimmed distribution has no docs: " + plan);
+        assertEquals(planned, run(with("migrate", options)));
+        assertEquals(plan, findings());
+    }
+
+    @Test
+    void containerDryRunAnalyzesTheCopiedFiles() throws IOException {
+        write("context/server.xml", "<Server><Service name=\"Catalina\"><Connector port=\"8080\" "
+                + "protocol=\"org.apache.coyote.http11.Http11AprProtocol\"/></Service></Server>");
+        write("context/shop/WEB-INF/web.xml", FAILED_REQUEST_FILTER);
+        javaxApp("context/shop");
+        Path dockerfile = write("context/Dockerfile", "FROM tomcat:9.0.85\n"
+                + "COPY server.xml /usr/local/tomcat/conf/server.xml\n"
+                + "COPY shop /usr/local/tomcat/webapps/shop\n");
+        Path output = temp.resolve("output");
+        String[] options = {"--dockerfile", dockerfile.toString(), "--output", output.toString(), "--target",
+            "11.0.29"};
+        int planned = run(with("container", with("--dry-run", options)));
+        List<String> plan = findings();
+        assertFalse(Files.exists(output));
+        assertTrue(plan.contains("C101 WARNING true \"Dockerfile (server.xml)\""), plan.toString());
+        assertTrue(plan.contains("C134 WARNING true \"shop!/WEB-INF/web.xml\""), plan.toString());
+        assertTrue(plan.contains("A401 INFO true \"shop\""), plan.toString());
+        assertEquals(planned, run(with("container", options)));
+        assertEquals(plan, findings());
+    }
+
+    @Test
+    void convertDryRunAsksTheMigrationToolAboutTextFiles() throws IOException {
+        Path app = write("app/WEB-INF/classes/app.properties", "filter=javax.servlet.Filter\n").getParent()
+                .getParent().getParent();
+        Path output = temp.resolve("converted");
+        String[] options = {"--in", app.toString(), "--out", output.toString(), "--target", "11.0.29"};
+        assertEquals(0, run(with("convert", with("--dry-run", options))));
+        assertTrue(Files.readString(temp.resolve("report/migration-report.json"))
+                .contains("\"action\": \"would be converted to jakarta\""));
+        assertFalse(Files.exists(output));
+        assertEquals(0, run(with("convert", options)));
+        assertTrue(Files.readString(temp.resolve("report/migration-report.json"))
+                .contains("\"action\": \"converted to jakarta\""));
+        assertEquals("filter=jakarta.servlet.Filter\n", Files.readString(output.resolve("WEB-INF/classes/app.properties")));
+    }
+
+    @Test
+    void springBootDryRunPlansTheReplacementTheMigrationMakes() throws IOException {
+        Path jar = temp.resolve("orders.jar");
+        try (OutputStream os = Files.newOutputStream(jar); ZipOutputStream z = new ZipOutputStream(os)) {
+            for (String n : new String[] {"BOOT-INF/lib/tomcat-embed-core-10.1.20.jar",
+                "BOOT-INF/lib/spring-boot-3.2.4.jar", "BOOT-INF/classpath.idx"}) {
+                z.putNextEntry(new ZipEntry(n));
+                z.write(n.endsWith(".idx") ? "- \"BOOT-INF/lib/tomcat-embed-core-10.1.20.jar\"\n"
+                        .getBytes(StandardCharsets.UTF_8) : new byte[] {1});
+                z.closeEntry();
+            }
+        }
+        Path embed = write("embed/tomcat-embed-core-10.1.34.jar", "new").getParent();
+        Path output = temp.resolve("patched.jar");
+        String[] options = {"--jar", jar.toString(), "--target", "10.1.34", "--embed-jars-dir", embed.toString(),
+            "--output", output.toString()};
+        assertEquals(0, run(with("springboot", with("--dry-run", options))));
+        List<String> plan = findings();
+        assertFalse(Files.exists(output));
+        assertTrue(plan.contains("A413 WARNING true \"orders.jar\""), plan.toString());
+        assertEquals(0, run(with("springboot", options)));
+        assertEquals(plan, findings());
+
+        Files.delete(embed.resolve("tomcat-embed-core-10.1.34.jar"));
+        assertEquals(1, run(with("springboot", with("--dry-run", options))), "fails where the migration would");
+    }
+
+    @Test
+    @EnabledOnOs({OS.LINUX, OS.MAC})
+    void forcedProjectCopiesRefuseLinksIntoTheProject() throws IOException {
+        Path project = write("shop/pom.xml", "<project/>").getParent();
+        Path source = write("shop/src/Filter.java", "import javax.servlet.Filter;\n");
+        Path elsewhere = Files.createDirectories(project.resolve("elsewhere"));
+        Path copy = Files.createDirectories(temp.resolve("copy"));
+        Files.createSymbolicLink(copy.resolve("src"), elsewhere);
+        List<String> before = snapshot(project);
+        assertEquals(64, run("source", "--project", project.toString(), "--output", copy.toString(), "--force"));
+        assertEquals(before, snapshot(project));
+        Files.delete(copy.resolve("src"));
+        Files.createLink(copy.resolve("pom.xml"), project.resolve("pom.xml"));
+        assertEquals(64, run("source", "--project", project.toString(), "--output", copy.toString(), "--force"));
+        assertEquals(before, snapshot(project));
+        assertEquals("import javax.servlet.Filter;\n", Files.readString(source));
     }
 
     @Test

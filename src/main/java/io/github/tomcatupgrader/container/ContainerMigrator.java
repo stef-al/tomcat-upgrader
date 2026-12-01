@@ -122,7 +122,8 @@ public final class ContainerMigrator {
                 line = em.group(1) + envInstruction(em.group(2), rel, i + 1);
             }
             Matcher cm = COPY.matcher(line);
-            if (cm.matches() && !ctx.options.dryRun && !cm.group(1).contains("--from=")) {
+            if (cm.matches() && !cm.group(1).contains("--from=")) {
+                // a dry run analyzes the copied files too, with writes disabled
                 copied(cm.group(2), ctxDir, out, rel, i + 1, sourceVersion);
             }
             if (line.matches("(?is)\\s*RUN\\s.*(sed|xmlstarlet|xsltproc).*(server\\.xml|context\\.xml|web\\.xml).*")) {
@@ -276,7 +277,7 @@ public final class ContainerMigrator {
             }
             Path relative = root.relativize(rooted);
             Path in = ctxDir.resolve(relative);
-            Path o = out.resolve(relative);
+            Path o = out == null ? null : out.resolve(relative);
             if (!Files.exists(in)) {
                 continue;
             }
@@ -304,11 +305,11 @@ public final class ContainerMigrator {
             switch (n) {
                 case "server.xml":
                     text = FileUtil.read(in);
-                    FileUtil.write(out, new ServerXmlMigrator(ctx).migrate(text, label, ServerXmlMigrator.Kind.SERVER));
+                    write(out, new ServerXmlMigrator(ctx).migrate(text, label, ServerXmlMigrator.Kind.SERVER));
                     break;
                 case "context.xml":
                     text = FileUtil.read(in);
-                    FileUtil.write(out, new ServerXmlMigrator(ctx).migrate(text, label, tomcatPath.startsWith("conf/")
+                    write(out, new ServerXmlMigrator(ctx).migrate(text, label, tomcatPath.startsWith("conf/")
                             ? ServerXmlMigrator.Kind.GLOBAL_CONTEXT : ServerXmlMigrator.Kind.CONTEXT));
                     break;
                 case "web.xml": {
@@ -318,7 +319,7 @@ public final class ContainerMigrator {
                     String theirs = ctx.stock.get(ctx.targetVersion, "web.xml");
                     String merged = theirs != null && tomcatPath.startsWith("conf/")
                             ? w.mergeConfWebXml(base, text, theirs, label) : text;
-                    FileUtil.write(out, w.applyRules(merged, label, tomcatPath.startsWith("conf/")));
+                    write(out, w.applyRules(merged, label, tomcatPath.startsWith("conf/")));
                     break;
                 }
                 case "catalina.properties":
@@ -328,18 +329,18 @@ public final class ContainerMigrator {
                     String merged = pm.merge(ctx.stock.get(ctx.sourceVersion, n), text,
                             ctx.stock.get(ctx.targetVersion, n) != null ? ctx.stock.get(ctx.targetVersion, n) : text,
                             label);
-                    FileUtil.write(out, n.equals("catalina.properties") ? pm.postProcessCatalinaProperties(merged, label)
+                    write(out, n.equals("catalina.properties") ? pm.postProcessCatalinaProperties(merged, label)
                             : merged);
                     break;
                 }
                 case "setenv.sh":
-                    FileUtil.write(out, new EnvScriptMigrator(ctx, null).migrateShell(FileUtil.read(in), label));
+                    write(out, new EnvScriptMigrator(ctx, null).migrateShell(FileUtil.read(in), label));
                     break;
                 default:
                     if (n.endsWith(".war") || (tomcatPath.startsWith("lib/") && n.endsWith(".jar"))) {
                         migrateApp(in, out, label);
                     } else if (tomcatPath.matches("conf/[^/]+/[^/]+/[^/]+\\.xml")) {
-                        FileUtil.write(out, new ServerXmlMigrator(ctx).migrate(FileUtil.read(in), label,
+                        write(out, new ServerXmlMigrator(ctx).migrate(FileUtil.read(in), label,
                                 ServerXmlMigrator.Kind.CONTEXT));
                     }
             }
@@ -350,9 +351,18 @@ public final class ContainerMigrator {
         }
     }
 
+    /** Writes a migrated copy; a dry run only reports what it would write. */
+    private void write(Path out, String text) throws IOException {
+        if (!ctx.options.dryRun) {
+            FileUtil.write(out, text);
+        }
+    }
+
     private void migrateApp(Path in, Path out, String label) throws IOException {
-        FileUtil.requireSeparatePaths(in, out);
-        FileUtil.deleteTree(out);
+        if (!ctx.options.dryRun) {
+            FileUtil.requireSeparatePaths(in, out);
+            FileUtil.deleteTree(out);
+        }
         new ArtifactTool(ctx).convert(in, out);
         Log.debug("Converted %s", label);
     }

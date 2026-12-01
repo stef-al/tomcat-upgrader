@@ -16,9 +16,12 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermission;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -159,14 +162,99 @@ public final class FileUtil {
                 + ". Choose a separate output path.");
     }
 
+    /**
+     * Rejects an existing output that contains a link into an input: a symbolic link to a path inside an input (or to a
+     * directory that contains one), or a hard link to an input file. Writing through such a link changes the input,
+     * so this runs before the first write into an output that {@code --force} reuses. Other links are left alone.
+     */
+    public static void requireNoLinksInto(Path output, List<Path> inputs) throws IOException {
+        if (!Files.isDirectory(output)) {
+            return;
+        }
+        List<Path> real = new ArrayList<>();
+        for (Path in : inputs) {
+            if (in != null && Files.exists(in)) {
+                real.add(in.toRealPath());
+            }
+        }
+        // files of the output with more than one name, by file key: they may be hard links to input files
+        Map<Object, Path> shared = new HashMap<>();
+        Files.walkFileTree(output.toRealPath(), new SimpleFileVisitor<Path>() {
+            @Override
+            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                if (attrs.isSymbolicLink()) {
+                    Path target = resolveForWriting(file.toAbsolutePath().getParent().resolve(
+                            Files.readSymbolicLink(file)));
+                    for (Path in : real) {
+                        if (target.startsWith(in) || in.startsWith(target)) {
+                            throw new IllegalArgumentException("Output " + output + " contains " + file + ", a link to "
+                                    + target + " that leads into the input " + in + ". Remove the link or choose a "
+                                    + "separate output path.");
+                        }
+                    }
+                } else if (attrs.isRegularFile() && attrs.fileKey() != null && linkCount(file) > 1) {
+                    shared.put(attrs.fileKey(), file);
+                }
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override
+            public FileVisitResult visitFileFailed(Path file, IOException exc) {
+                return FileVisitResult.CONTINUE;
+            }
+        });
+        if (shared.isEmpty()) {
+            return;
+        }
+        for (Path in : real) {
+            Files.walkFileTree(in, new SimpleFileVisitor<Path>() {
+                @Override
+                public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
+                    Path alias = attrs.fileKey() == null ? null : shared.get(attrs.fileKey());
+                    if (alias != null) {
+                        throw new IllegalArgumentException("Output file " + alias + " is a hard link to the input "
+                                + file + ". Remove it or choose a separate output path.");
+                    }
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public FileVisitResult visitFileFailed(Path file, IOException exc) {
+                    return FileVisitResult.CONTINUE;
+                }
+            });
+        }
+    }
+
+    private static int linkCount(Path file) {
+        try {
+            return ((Number) Files.getAttribute(file, "unix:nlink", LinkOption.NOFOLLOW_LINKS)).intValue();
+        } catch (UnsupportedOperationException | IllegalArgumentException | IOException e) {
+            return 1;
+        }
+    }
+
     /** Copies a tree, following the top-level link but preserving nested symbolic links as copies of their targets. */
     public static void copyTree(Path from, Path to) throws IOException {
+        copyTree(from, to, dir -> false);
+    }
+
+    /**
+     * Copies a tree like {@link #copyTree(Path, Path)}, leaving out the directories that {@code skip} accepts (given
+     * relative to {@code from}). Each directory and file is checked before it is written: a link in an existing output
+     * must not lead back into the input.
+     */
+    public static void copyTree(Path from, Path to, Predicate<Path> skip) throws IOException {
         requireSeparatePaths(from, to);
         Path src = from.toRealPath();
         Files.walkFileTree(src, new SimpleFileVisitor<Path>() {
             @Override
             public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) throws IOException {
-                Path target = to.resolve(src.relativize(dir).toString());
+                Path rel = src.relativize(dir);
+                if (!dir.equals(src) && skip.test(rel)) {
+                    return FileVisitResult.SKIP_SUBTREE;
+                }
+                Path target = to.resolve(rel.toString());
                 insideOutput(target);
                 Files.createDirectories(target);
                 return FileVisitResult.CONTINUE;

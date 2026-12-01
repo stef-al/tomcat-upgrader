@@ -30,6 +30,7 @@ import io.github.tomcatupgrader.rules.Rules;
 import io.github.tomcatupgrader.scripts.EnvScriptMigrator;
 import io.github.tomcatupgrader.scripts.ServiceMigrator;
 import io.github.tomcatupgrader.stock.Distribution;
+import io.github.tomcatupgrader.stock.TargetContents;
 import io.github.tomcatupgrader.util.FileUtil;
 import io.github.tomcatupgrader.util.Log;
 import io.github.tomcatupgrader.verify.SmokeTester;
@@ -104,7 +105,11 @@ public final class InstallUpgrader {
             if (o.targetHome != null) {
                 stockHome = o.targetHome;
             }
+            if (ownsHome) {
+                ctx.plannedHome = TargetContents.of(o.targetHome, o.targetDist, ctx.targetVersion);
+            }
         }
+        ctx.homeWritable = ownsHome;
         if (stockHome != null) {
             ctx.targetHome = stockHome;
         }
@@ -274,6 +279,9 @@ public final class InstallUpgrader {
                 : src.base.resolveSibling(src.base.getFileName() + "-migrated");
         if (!o.dryRun) {
             checkOutputDirectory(outRoot);
+            if (o.externalAppsDir != null) {
+                checkOutputLocation(o.externalAppsDir);
+            }
         }
         String major = String.valueOf(ctx.targetVersion.major());
         switch (src.layout) {
@@ -327,15 +335,40 @@ public final class InstallUpgrader {
     }
 
     private void checkOutputDirectory(Path output) throws IOException {
-        FileUtil.requireSeparatePaths(ctx.source.base, output);
-        FileUtil.requireSeparatePaths(ctx.source.home, output);
-        FileUtil.requireSeparatePaths(ctx.source.conf, output);
-        if (o.targetHome != null) {
-            FileUtil.requireSeparatePaths(o.targetHome, output);
+        checkOutputLocation(output, true);
+    }
+
+    private void checkOutputLocation(Path output) throws IOException {
+        checkOutputLocation(output, false);
+    }
+
+    /**
+     * An output must not overlap what the migration reads, must be empty unless --force is given, and must not contain
+     * links into the inputs (--force reuses an output as it is).
+     */
+    private void checkOutputLocation(Path output, boolean empty) throws IOException {
+        List<Path> inputs = inputs();
+        for (Path in : inputs) {
+            FileUtil.requireSeparatePaths(in, output);
         }
-        if (!o.force && Files.isDirectory(output) && !FileUtil.list(output).isEmpty()) {
+        if (empty && !o.force && Files.isDirectory(output) && !FileUtil.list(output).isEmpty()) {
             throw new IOException("Output directory " + output + " is not empty (use --force to overwrite)");
         }
+        FileUtil.requireNoLinksInto(output, inputs);
+    }
+
+    /** What the migration reads and never writes: the installation with its scripts and units, the target home. */
+    private List<Path> inputs() {
+        TomcatInstallation src = ctx.source;
+        List<Path> in = new ArrayList<>(List.of(src.base, src.home, src.conf));
+        in.addAll(src.envFiles);
+        in.addAll(src.systemdUnits);
+        for (Path p : new Path[] {o.targetHome, o.targetDist, o.systemdUnit, o.windowsServiceExport}) {
+            if (p != null && Files.exists(p)) {
+                in.add(p);
+            }
+        }
+        return in;
     }
 
     /** A separate CATALINA_BASE given --target-home runs on that installation, which is never written to. */
@@ -491,7 +524,21 @@ public final class InstallUpgrader {
         for (Path f : src.envFiles) {
             String name = FileUtil.fileName(f);
             Path dest;
-            if (f.startsWith(src.base) || f.startsWith(src.home)) {
+            if (!f.startsWith(src.base) && f.startsWith(src.home) && !ownsHome) {
+                // The new CATALINA_HOME is shared or package-managed and is not written to. catalina.sh and
+                // catalina.bat read CATALINA_BASE/bin first, so the script moves there - unless the old CATALINA_BASE
+                // had its own, which took precedence over this one.
+                if (Files.isRegularFile(src.base.resolve("bin").resolve(name))) {
+                    ctx.add(Rules.ENV_FILE.finding(Severity.INFO).file("CATALINA_HOME/bin/" + name).message("Not "
+                            + "carried over: CATALINA_BASE/bin/" + name + " took precedence over it, and the new "
+                            + "CATALINA_HOME " + ctx.outHome + " is not written to").build());
+                    continue;
+                }
+                dest = ctx.outBase.resolve("bin").resolve(name);
+                ctx.add(Rules.ENV_FILE.finding(Severity.INFO).file("CATALINA_HOME/bin/" + name).fixed(true)
+                        .message("Placed in the new CATALINA_BASE/bin, which catalina scripts read first, because the "
+                                + "new CATALINA_HOME " + ctx.outHome + " is not written to").build());
+            } else if (f.startsWith(src.base) || f.startsWith(src.home)) {
                 dest = (f.startsWith(src.base) ? ctx.outBase : ctx.outHome).resolve("bin").resolve(name);
             } else if (src.layout == Layout.DEBIAN && f.startsWith(src.root.resolve("etc/default"))) {
                 dest = outRoot.resolve("etc/default/" + newPackage);

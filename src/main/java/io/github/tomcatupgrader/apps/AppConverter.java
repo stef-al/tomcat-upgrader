@@ -59,6 +59,8 @@ public final class AppConverter {
     /** Converts {@code source} (WAR, JAR or directory) to {@code dest}. Returns true if anything changed. */
     public boolean convert(Path source, Path dest) throws IOException {
         FileUtil.requireSeparatePaths(source, dest);
+        // the migration tool writes into an existing directory as it finds it
+        FileUtil.requireNoLinksInto(dest, List.of(source));
         Migration m = new Migration();
         m.setSource(source.toFile());
         m.setDestination(dest.toFile());
@@ -66,6 +68,36 @@ public final class AppConverter {
         if (dest.getParent() != null) {
             Files.createDirectories(dest.getParent());
         }
+        m.execute();
+        return m.hasConverted();
+    }
+
+    /** Where the migration tool writes when only its verdict counts: nothing is stored. */
+    private static final java.io.File DISCARD = new java.io.File(FileUtil.isWindows() ? "NUL" : "/dev/null");
+
+    /**
+     * Whether {@link #convert} would change anything in {@code source}, decided by the migration tool itself with its
+     * output discarded, so a dry run writes nothing. Files of a directory are run one by one, as the tool does.
+     */
+    public boolean wouldConvert(Path source) throws IOException {
+        if (!Files.isDirectory(source)) {
+            return discarded(source);
+        }
+        try (java.util.stream.Stream<Path> files = Files.walk(source, java.nio.file.FileVisitOption.FOLLOW_LINKS)) {
+            for (Path f : (Iterable<Path>) files.filter(Files::isRegularFile)::iterator) {
+                if (discarded(f)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean discarded(Path file) throws IOException {
+        Migration m = new Migration();
+        m.setSource(file.toFile());
+        m.setDestination(DISCARD);
+        m.setEESpecProfile(profile());
         m.execute();
         return m.hasConverted();
     }

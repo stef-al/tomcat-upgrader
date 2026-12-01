@@ -131,7 +131,13 @@ uses `HTTPS_PROXY`/`NO_PROXY`, or Java's own settings (`java -Dhttps.proxyHost=â
 those are given.
 
 Applications are converted ahead of time by default; `--apps legacy` deploys them through `webapps-javaee` instead,
-`--apps copy` copies them unchanged, `--apps skip` leaves them out.
+`--apps copy` copies them unchanged, `--apps skip` leaves them out. In `webapps-javaee` Tomcat converts only the
+namespace, so the tool still migrates the descriptors inside the applications, and adds the Apache migration tool to
+`lib/` when the target lacks it.
+
+A target CATALINA_HOME that serves a separate CATALINA_BASE (`--target-home` with `--source-base`), and a packaged one,
+is never written to: what would go there (jars and `setenv` scripts of the old CATALINA_HOME, the migration tool) goes
+to the new CATALINA_BASE, which Tomcat reads first.
 
 `--verify` copies the migrated base to a temporary directory, shifts every port by `--port-offset` (10000), starts
 Tomcat with the target Java, requests every application (and `--probe` paths), stops it and adds the results and
@@ -215,10 +221,13 @@ Reports are written as Markdown, JSON and HTML (`--format`): to `<output>/upgrad
 (`./tomcat-verify-report/` for `verify`) otherwise. `--report-dir` chooses another directory.
 
 `--dry-run` previews a migration and writes only its reports, to `./tomcat-upgrade-report/` or `--report-dir`:
-nothing is copied, converted or downloaded, and `--output` may be omitted. The preview lists the findings the
-migration would report, with its edits under **Planned automatic changes** (`analyze` is `migrate --dry-run`; `scan`
-also lists the descriptor edits `convert` would make). `--verify` needs a migration. For source projects, preview
-uses the built-in engine. OpenRewrite and `--run-build` require a working copy or an explicit in-place migration.
+nothing is copied, converted or downloaded, and `--output` may be omitted. The preview reads what the migration
+reads (files a Dockerfile copies, `--target-home`, the entries of `--target-dist`, `--embed-jars-dir`) and lists the
+findings the migration would report, with its edits under **Planned automatic changes** (`analyze` is
+`migrate --dry-run`; `scan` also lists the descriptor edits `convert` would make). Whether an application needs
+converting is decided by the Apache migration tool itself, run with its output discarded. `--verify` needs a
+migration. For source projects, preview uses the built-in engine. OpenRewrite and `--run-build` require a working
+copy or an explicit in-place migration.
 
 - **Action required**: errors the tool could not fix (removed APIs used by your code, missing classes â€¦);
 - **Review**: behaviour changes and edits worth a look (entries marked "changed" were already edited);
@@ -258,7 +267,8 @@ Exit codes: `0` done, `2` done with open errors, `1` failure, `64` usage error.
 | `--dockerfile FILE`, `--context DIR`, `--k8s FILE\|DIR`, `--docker-java N` | containers |
 
 Choose separate input and output paths. For directory copies, use a sibling directory or another location
-outside the input tree. This also applies with `--force`.
+outside the input tree. This also applies with `--force`: an output it reuses must not contain a symbolic link that
+leads into an input, nor a hard link to an input file.
 
 ## Testing
 
@@ -269,8 +279,8 @@ outside the input tree. This also applies with `--force`.
   starting the results on official Apache distributions and probing every test application. It needs `TC9_HOME`,
   `TC101_HOME`, `TC11_HOME` (and `TC9_NEW_HOME`, `TC101_NEW_HOME` for the minor-upgrade scenarios). Set
   `TC9_JAVA_HOME` if the Java 8 JDK for the Tomcat 9 patch scenario is not in `/usr/lib/jvm/java-8-openjdk-amd64`.
-  Each installation scenario first runs the dry run of its migration and checks that it planned exactly the findings
-  the migration reports. Without network access the scripts in [tools/dev](tools/dev/README.md) assemble such
+  Every migration of an installation, a container, a Spring Boot jar and the built-in source migrations first runs
+  as a dry run, which must write nothing and plan exactly the findings the migration then reports. Without network access the scripts in [tools/dev](tools/dev/README.md) assemble such
   distributions.
 - **With network access** (`E2E_NETWORK=1`): downloads from the Apache mirrors (newest release, archive, cache,
   offline mode, a corrupted cache entry), real Spring Boot 2.7, 3.3 and 4.0 applications built with Maven whose

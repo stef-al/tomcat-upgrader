@@ -17,7 +17,7 @@
 #                                      its environment (default: TCU)
 #   MVN                                Maven command for building the Spring Boot applications (default: mvn)
 #
-# Scenarios: tarball101 tarball11 split11 debian windows container source springboot minor9 minor101 opentext
+# Scenarios: tarball101 tarball11 split11 legacy11 debian windows container source springboot minor9 minor101 opentext
 #            (default: all)
 # Network scenarios: download springboot-real source-build (default with E2E_NETWORK=1)
 set -uo pipefail
@@ -37,7 +37,7 @@ if [ -z "${TCU:-}" ]; then
     [ -n "$JAR" ] || { echo "build the jar first (./build.sh)" >&2; exit 1; }
     TCU="java -jar $JAR"
 fi
-SCENARIOS=${*:-tarball101 tarball11 split11 debian windows container source springboot minor9 minor101 opentext \
+SCENARIOS=${*:-tarball101 tarball11 split11 legacy11 debian windows container source springboot minor9 minor101 opentext \
 ${E2E_NETWORK:+download springboot-real source-build}}
 TCU_NET=${TCU_NET:-$TCU}
 MVN=${MVN:-mvn}
@@ -99,18 +99,25 @@ plan() { # output options...: dry run of the migration into output that follows;
     $TCU analyze "$@" --output "$o" --report-dir "$o-plan" > "$OUT/$CURRENT-plan.log" 2>&1
     check "dry run wrote nothing" absent "$o"
 }
-same_plan() { # output: the migration reported exactly the findings its dry run planned (verification aside)
-    python3 -I - "$1-plan/migration-report.json" "$1/upgrade-report/migration-report.json" <<'PY'
+same_findings() { # dry-run report, migration report (JSON): the same findings, verification aside
+    python3 -I - "$1" "$2" <<'PY'
 import json, re, sys
-PAST = {"convert": "Converted ", "migrate": "Migrated "}
+PAST = {"convert": "Converted ", "migrate": "Migrated ", "update": "Updated "}
 def findings(path):
     with open(path, encoding="utf-8") as f:
         found = json.load(f)["findings"]
     return sorted((x["rule"], x["severity"], x["fixed"], x["file"] or "",
-                   re.sub(r"^Would (convert|migrate) ", lambda m: PAST[m.group(1)], x["message"] or ""))
+                   re.sub(r"^(Would (convert|migrate|update) |would be )",
+                          lambda m: PAST.get(m.group(2) or "", ""), x["message"] or ""))
                   for x in found if x["rule"] != "V701")
 sys.exit(0 if findings(sys.argv[1]) == findings(sys.argv[2]) else 1)
 PY
+}
+same_plan() { # output: the migration reported exactly the findings its dry run planned
+    same_findings "$1-plan/migration-report.json" "$1/upgrade-report/migration-report.json"
+}
+tree_sum() { # dir: one checksum over the names and contents of all files below dir
+    (cd "$1" && find . -type f -print0 | sort -z | xargs -0 sha1sum | sha1sum)
 }
 
 echo "== building fixtures"
@@ -195,11 +202,13 @@ if want split11; then
     CURRENT=split11
     echo "== $CURRENT: Tomcat 10.1 with separate CATALINA_BASE -> 11.0"
     O="$OUT/$CURRENT"
+    HOME_SUM=$(tree_sum "$TC11_HOME")
     plan "$O" --source "$FX/tc101-home" --source-base "$FX/tc101-base" --target-home "$TC11_HOME" \
         --java-home "$TARGET_JAVA" --systemd-unit "$FX/tc101.service"
     tcu migrate --source "$FX/tc101-home" --source-base "$FX/tc101-base" --output "$O" --target-home "$TC11_HOME" \
         --java-home "$TARGET_JAVA" --systemd-unit "$FX/tc101.service" --verify --probe /modern-api/status
     R="$O/upgrade-report/migration-report.md"
+    check "shared CATALINA_HOME unchanged" [ "$(tree_sum "$TC11_HOME")" = "$HOME_SUM" ]
     check "dry run planned exactly what the migration did" same_plan "$O"
     check "migrated instance started" has "$R" "Migrated instance started"
     check "GET /modern-api/status -> 200" has "$R" "GET /modern-api/status -> HTTP 200"
@@ -211,6 +220,35 @@ if want split11; then
     check "unit: JAVA_HOME updated" has "$O/systemd/tc101.service" "JAVA_HOME=$TARGET_JAVA"
     check "unit: UseParallelOldGC replaced" has "$O/systemd/tc101.service" "UseParallelGC"
     check "setenv: UseBiasedLocking removed" active_lacks "$O/bin/setenv.sh" "UseBiasedLocking"
+fi
+
+if want legacy11; then
+    CURRENT=legacy11
+    echo "== $CURRENT: Tomcat 9 with separate CATALINA_BASE -> 11.0 on a shared home without the migration tool, --apps legacy"
+    O="$OUT/$CURRENT"
+    SHARED="$WORK/tc11-shared"
+    rm -rf "$SHARED" "$WORK/tc9-base"
+    cp -a "$TC11_HOME" "$SHARED"
+    rm -f "$SHARED"/lib/jakartaee-migration-*.jar
+    cp -a "$FX/tc9-tarball" "$WORK/tc9-base"
+    HOME_SUM=$(tree_sum "$SHARED")
+    plan "$O" --source "$TC9_HOME" --source-base "$WORK/tc9-base" --target-home "$SHARED" --apps legacy \
+        --java-home "$TARGET_JAVA"
+    tcu migrate --source "$TC9_HOME" --source-base "$WORK/tc9-base" --output "$O" --target-home "$SHARED" \
+        --apps legacy --java-home "$TARGET_JAVA" --verify --probe /legacy-shop/hello --probe /reports/db
+    R="$O/upgrade-report/migration-report.md"
+    check "dry run planned exactly what the migration did" same_plan "$O"
+    check "dry run planned the migration tool in the new base" has "$O-plan/migration-report.md" \
+        "Added the Apache migration tool to the new CATALINA_BASE/lib"
+    check "shared CATALINA_HOME unchanged" [ "$(tree_sum "$SHARED")" = "$HOME_SUM" ]
+    check "migration tool placed in the new CATALINA_BASE/lib" exists "$O/lib/jakartaee-migration-shaded.jar"
+    check "applications placed in the legacy app base" exists "$O/webapps-javaee/legacy-shop.war"
+    check "legacy application descriptors migrated" zip_lacks_active "$O/webapps-javaee/legacy-shop.war" \
+        "META-INF/context.xml" "LegacyCookieProcessor"
+    check "migrated instance started" has "$R" "Migrated instance started"
+    check "GET /legacy-shop/hello -> 200 (converted by Tomcat at deployment)" has "$R" \
+        "GET /legacy-shop/hello -> HTTP 200"
+    check "GET /reports/db -> 200" has "$R" "GET /reports/db -> HTTP 200"
 fi
 
 if want debian; then
@@ -258,8 +296,14 @@ if want container; then
     CURRENT=container
     echo "== $CURRENT: Dockerfile and Kubernetes manifests -> 11.0"
     O="$OUT/$CURRENT"
+    $TCU container --dry-run --dockerfile "$FX/docker/Dockerfile" --k8s "$FX/docker/k8s" --k8s "$FX/docker/chart" \
+        --output "$O" --target 11.0 --docker-java 21 --report-dir "$O-plan" > "$OUT/$CURRENT-plan.log" 2>&1
+    PLAN_RC=$?
+    check "dry run wrote nothing" absent "$O"
     tcu container --dockerfile "$FX/docker/Dockerfile" --k8s "$FX/docker/k8s" --k8s "$FX/docker/chart" \
         --output "$O" --target 11.0 --docker-java 21
+    check "dry run found the errors of the copied application (exit code $RC)" [ "$PLAN_RC" = "$RC" ]
+    check "dry run planned exactly what the migration did" same_plan "$O"
     check "FROM updated" has "$O/docker/Dockerfile" "FROM tomcat:11.0"
     check "Dockerfile JVM options migrated" lacks "$O/docker/Dockerfile" "UseConcMarkSweepGC"
     check "copied server.xml migrated" lacks "$O/docker/conf/server.xml" "Http11AprProtocol"
@@ -272,7 +316,11 @@ fi
 if want source; then
     CURRENT=source
     echo "== $CURRENT: Maven, Gradle and Spring Boot projects -> 11.0"
+    $TCU source --dry-run --project "$FX/projects/maven-war" --target 11.0 --report-dir "$OUT/maven-war-plan" \
+        > "$OUT/$CURRENT-plan.log" 2>&1
     tcu source --project "$FX/projects/maven-war" --output "$OUT/maven-war" --target 11.0
+    check "maven-war: dry run planned exactly what the migration did" same_findings \
+        "$OUT/maven-war-plan/migration-report.json" "$OUT/maven-war-upgrade-report/migration-report.json"
     P="$OUT/maven-war"
     check "pom: servlet API 6.1" has "$P/pom.xml" "<artifactId>jakarta.servlet-api</artifactId>"
     check "pom: JSTL 3 implementation added" has "$P/pom.xml" "org.glassfish.web"
@@ -283,7 +331,11 @@ if want source; then
     check "web.xml: Servlet 6.1 schema" has "$P/src/main/webapp/WEB-INF/web.xml" 'version="6.1"'
     check "web.xml: FailedRequestFilter commented out" xml_lacks "$P/src/main/webapp/WEB-INF/web.xml" \
         "FailedRequestFilter"
+    $TCU source --dry-run --project "$FX/projects/gradle-war" --target 11.0 --report-dir "$OUT/gradle-war-plan" \
+        > "$OUT/$CURRENT-plan.log" 2>&1
     tcu source --project "$FX/projects/gradle-war" --output "$OUT/gradle-war" --target 11.0
+    check "gradle-war: dry run planned exactly what the migration did" same_findings \
+        "$OUT/gradle-war-plan/migration-report.json" "$OUT/gradle-war-upgrade-report/migration-report.json"
     check "gradle: jakarta servlet API" has "$OUT/gradle-war/build.gradle" "jakarta.servlet:jakarta.servlet-api:6.1.0"
     check "gradle: Java 17" has "$OUT/gradle-war/build.gradle" "sourceCompatibility = '17'"
     tcu source --project "$FX/projects/boot2" --output "$OUT/boot2" --target 11.0 --spring-boot-version 4.0.0
@@ -297,9 +349,15 @@ if want springboot; then
     echo "== $CURRENT: embedded Tomcat patch upgrade in an executable jar"
     O="$OUT/$CURRENT"
     mkdir -p "$O"
-    tcu springboot --jar "$FX/boot/orders-service.jar" --target "$(ls "$FX/boot/embed" | sed -n 's/tomcat-embed-core-\(.*\)\.jar/\1/p')" \
+    V=$(ls "$FX/boot/embed" | sed -n 's/tomcat-embed-core-\(.*\)\.jar/\1/p')
+    $TCU springboot --dry-run --jar "$FX/boot/orders-service.jar" --target "$V" --output "$O/orders-service.jar" \
+        --embed-jars-dir "$FX/boot/embed" --report-dir "$O/plan" > "$OUT/$CURRENT-plan.log" 2>&1
+    check "dry run wrote nothing" absent "$O/orders-service.jar"
+    tcu springboot --jar "$FX/boot/orders-service.jar" --target "$V" \
         --output "$O/orders-service.jar" --embed-jars-dir "$FX/boot/embed" --report-dir "$O/report"
     check "exit code 0" rc_is 0
+    check "dry run planned exactly what the migration did" same_findings "$O/plan/migration-report.json" \
+        "$O/report/migration-report.json"
     check "embedded Tomcat replaced" sh -c "unzip -l '$O/orders-service.jar' | grep -q 'tomcat-embed-core-10.1.[0-9]*.jar' && ! unzip -l '$O/orders-service.jar' | grep -q 'tomcat-embed-core-10.1.20.jar'"
     check "nested jars stored uncompressed" sh -c "unzip -v '$O/orders-service.jar' | grep 'BOOT-INF/lib/tomcat-embed-core' | grep -q Stored"
     check "classpath.idx updated" sh -c "unzip -p '$O/orders-service.jar' BOOT-INF/classpath.idx | grep -qv 10.1.20"

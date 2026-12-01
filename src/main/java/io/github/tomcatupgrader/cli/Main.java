@@ -273,6 +273,19 @@ public final class Main {
                     FileUtil.requireSeparatePaths(input, o.output.resolve("docker"));
                 }
             }
+            // --force may reuse an output: what the command writes there must not lead into its inputs
+            List<Path> inputs = new ArrayList<>(o.kubernetesPaths);
+            if (o.dockerfile != null) {
+                inputs.add(o.dockerfile);
+                inputs.add(o.dockerContext != null ? o.dockerContext : o.dockerfile.toAbsolutePath().getParent());
+            }
+            for (Path written : List.of(o.output.resolve("docker"), o.output.resolve("k8s"),
+                    o.output.resolve("upgrade-report"))) {
+                for (Path input : inputs) {
+                    FileUtil.requireSeparatePaths(input, written);
+                }
+                FileUtil.requireNoLinksInto(written, inputs);
+            }
         }
         if (o.dockerfile != null) {
             Log.step("Migrating %s", o.dockerfile);

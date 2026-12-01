@@ -207,7 +207,7 @@ public final class WebappMigrator {
                     legacyUsed |= userApp(a);
                 }
             }
-            removeUnusedStockApps(h, present, targetHome);
+            removeUnusedStockApps(h, present);
         }
         if (legacyUsed) {
             ensureMigrationToolInLib();
@@ -310,13 +310,13 @@ public final class WebappMigrator {
         return s.replace("\r\n", "\n").trim();
     }
 
-    private void removeUnusedStockApps(HostInfo h, Set<String> present, Path targetHome) throws IOException {
+    private void removeUnusedStockApps(HostInfo h, Set<String> present) throws IOException {
         if (ctx.options.includeStockApps) {
             return;
         }
         for (String n : STOCK_APPS) {
             Path p = h.outAppBase.resolve(n);
-            if (present.contains(n) || !(ctx.options.dryRun ? bundled(h, n, targetHome) : Files.isDirectory(p))) {
+            if (present.contains(n) || !(ctx.options.dryRun ? bundled(h, n) : Files.isDirectory(p))) {
                 continue;
             }
             if (!ctx.options.dryRun) {
@@ -330,17 +330,13 @@ public final class WebappMigrator {
 
     /**
      * For a dry run: whether the new installation will bring the bundled application {@code name} into the app base
-     * of {@code h}. It does when the new CATALINA_BASE is the installed distribution: a copy of the target home, or a
-     * downloaded release, which ships all of {@link #STOCK_APPS} in webapps.
+     * of {@code h}. It does when the new CATALINA_BASE is the distribution this run installs and that has it.
      */
-    private boolean bundled(HostInfo h, String name, Path targetHome) {
-        if (!outBase.equals(ctx.outHome) || !h.outAppBase.startsWith(outBase)) {
+    private boolean bundled(HostInfo h, String name) {
+        if (ctx.plannedHome == null || !outBase.equals(ctx.outHome) || !h.outAppBase.startsWith(outBase)) {
             return false;
         }
-        if (targetHome != null) {
-            return Files.isDirectory(targetHome.resolve(FileUtil.rel(outBase, h.outAppBase)).resolve(name));
-        }
-        return h.outAppBase.equals(outBase.resolve("webapps"));
+        return ctx.plannedHome.hasDirectory(FileUtil.rel(outBase, h.outAppBase.resolve(name)).replace('\\', '/'));
     }
 
     private Report.AppSummary summary(AppEntry a, String kind) {
@@ -407,8 +403,13 @@ public final class WebappMigrator {
             }
         } else if (mode == Options.AppsMode.LEGACY && !a.external) {
             Path legacyDir = outBase.resolve(a.host.legacyAppBase).resolve(FileUtil.fileName(a.src));
+            // Tomcat converts only the namespace when it deploys the application: Tomcat's own changes (a removed
+            // cookie processor in META-INF/context.xml, removed filters in WEB-INF/web.xml) are made here
             if (!ctx.options.dryRun) {
                 copy(a.src, legacyDir);
+                converter.migrateDescriptors(legacyDir, label);
+            } else {
+                converter.planDescriptors(a.src, label, false);
             }
             legacy = true;
             sum.action = "placed in " + a.host.legacyAppBase + " for conversion at deployment";
@@ -524,21 +525,18 @@ public final class WebappMigrator {
         }
     }
 
-    /** Writes the shaded migration tool into lib/ so Tomcat can convert apps from legacyAppBase. */
+    /**
+     * Writes the shaded migration tool into lib/ so Tomcat can convert apps from legacyAppBase, unless the new
+     * CATALINA_HOME has it (Tomcat 10.1 and later releases do). Tomcat loads it with the common class loader, which
+     * also reads CATALINA_BASE/lib: that is where it goes when the new CATALINA_HOME is shared and not written to.
+     */
     private void ensureMigrationToolInLib() throws IOException {
-        if (ctx.options.dryRun) {
+        boolean present = ctx.options.dryRun && ctx.plannedHome != null ? ctx.plannedHome.hasMigrationTool()
+                : io.github.tomcatupgrader.stock.TargetContents.hasMigrationTool(ctx.outHome.resolve("lib"));
+        if (present) {
             return;
         }
-        Path lib = ctx.outHome.resolve("lib");
-        try {
-            for (Path p : FileUtil.list(lib)) {
-                if (FileUtil.fileName(p).startsWith("jakartaee-migration")) {
-                    return;
-                }
-            }
-        } catch (IOException e) {
-            // continue
-        }
+        Path lib = (ctx.homeWritable ? ctx.outHome : outBase).resolve("lib");
         Path dest = lib.resolve("jakartaee-migration-shaded.jar");
         CodeSource cs = Migration.class.getProtectionDomain().getCodeSource();
         if (cs == null) {
@@ -550,27 +548,36 @@ public final class WebappMigrator {
         } catch (java.net.URISyntaxException e) {
             return;
         }
-        Files.createDirectories(lib);
-        if (Files.isRegularFile(from)) {
-            try (JarFile in = new JarFile(from.toFile()); OutputStream os = Files.newOutputStream(dest);
-                    JarOutputStream out = new JarOutputStream(os)) {
-                Enumeration<JarEntry> en = in.entries();
-                while (en.hasMoreElements()) {
-                    JarEntry e = en.nextElement();
-                    if (e.isDirectory() || !e.getName().startsWith("org/apache/tomcat/jakartaee/")) {
-                        continue;
-                    }
-                    out.putNextEntry(new JarEntry(e.getName()));
-                    try (InputStream is = in.getInputStream(e)) {
-                        is.transferTo(out);
-                    }
-                    out.closeEntry();
-                }
-            }
-            ctx.add(Rules.APP_CONVERTED.finding(Severity.INFO).file("lib/jakartaee-migration-shaded.jar").fixed(true)
-                    .message("Added the Apache migration tool to lib/ so Tomcat can convert applications placed in the "
-                            + "legacy app base").build());
+        if (!Files.isRegularFile(from)) {
+            return;
         }
+        String where = ctx.homeWritable || outBase.equals(ctx.outHome) ? "lib/"
+                : "the new CATALINA_BASE/lib (the new CATALINA_HOME " + ctx.outHome + " is not written to)";
+        if (ctx.options.dryRun) {
+            ctx.add(Rules.APP_CONVERTED.finding(Severity.INFO).file("lib/jakartaee-migration-shaded.jar").fixed(true)
+                    .message("Added the Apache migration tool to " + where + " so Tomcat can convert applications placed "
+                            + "in the legacy app base").build());
+            return;
+        }
+        Files.createDirectories(lib);
+        try (JarFile in = new JarFile(from.toFile()); OutputStream os = Files.newOutputStream(dest);
+                JarOutputStream out = new JarOutputStream(os)) {
+            Enumeration<JarEntry> en = in.entries();
+            while (en.hasMoreElements()) {
+                JarEntry e = en.nextElement();
+                if (e.isDirectory() || !e.getName().startsWith("org/apache/tomcat/jakartaee/")) {
+                    continue;
+                }
+                out.putNextEntry(new JarEntry(e.getName()));
+                try (InputStream is = in.getInputStream(e)) {
+                    is.transferTo(out);
+                }
+                out.closeEntry();
+            }
+        }
+        ctx.add(Rules.APP_CONVERTED.finding(Severity.INFO).file("lib/jakartaee-migration-shaded.jar").fixed(true)
+                .message("Added the Apache migration tool to " + where + " so Tomcat can convert applications placed "
+                        + "in the legacy app base").build());
     }
 
     /** Applies attribute changes to output XML files: key "Element[name=x]@attr" or "Element@attr". */

@@ -56,7 +56,9 @@ public final class SourceMigrator {
             if (Files.exists(work) && !FileUtil.list(work).isEmpty() && !o.force) {
                 throw new IOException("Output " + work + " is not empty (use --force)");
             }
-            copyProject(project, work);
+            FileUtil.requireNoLinksInto(work, List.of(project));
+            // build output and tool caches stay behind; every directory and file is checked before it is written
+            FileUtil.copyTree(project, work, dir -> COPY_SKIP.contains(FileUtil.fileName(dir)));
         }
         ctx.report.meta("Project", project);
         if (!o.dryRun) {
@@ -79,25 +81,6 @@ public final class SourceMigrator {
             build(work, !poms.isEmpty());
         }
         return work;
-    }
-
-    private void copyProject(Path from, Path to) throws IOException {
-        Files.walkFileTree(from, new SimpleFileVisitor<Path>() {
-            @Override
-            public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) throws IOException {
-                if (!dir.equals(from) && COPY_SKIP.contains(FileUtil.fileName(dir))) {
-                    return FileVisitResult.SKIP_SUBTREE;
-                }
-                Files.createDirectories(to.resolve(from.relativize(dir).toString()));
-                return FileVisitResult.CONTINUE;
-            }
-
-            @Override
-            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
-                FileUtil.copyFile(file, to.resolve(from.relativize(file).toString()));
-                return FileVisitResult.CONTINUE;
-            }
-        });
     }
 
     private static List<Path> find(Path root, String name) throws IOException {

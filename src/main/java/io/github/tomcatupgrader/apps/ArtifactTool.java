@@ -57,8 +57,17 @@ public final class ArtifactTool {
         AppConverter c = new AppConverter(ctx);
         if (ctx.options.dryRun) {
             int descriptors = planDescriptors(c, in, FileUtil.fileName(out != null ? out : in));
-            boolean javax = "javax".equals(s.namespace) || "mixed".equals(s.namespace);
-            s.action = (ctx.toJakarta() && javax ? "would be converted to jakarta" : ctx.toJakarta()
+            boolean converts = false;
+            if (ctx.toJakarta()) {
+                try {
+                    // the migration tool's own verdict: it also converts text files such as properties
+                    converts = c.wouldConvert(in);
+                } catch (IOException | java.io.UncheckedIOException e) {
+                    Log.debug("Predicting the conversion of %s from the scan: %s", in, e.getMessage());
+                    converts = "javax".equals(s.namespace) || "mixed".equals(s.namespace);
+                }
+            }
+            s.action = (converts ? "would be converted to jakarta" : ctx.toJakarta()
                     ? "would be copied (nothing to convert)"
                     : "would be copied (no conversion for Tomcat " + ctx.targetVersion.line() + ")")
                     + (descriptors > 0 ? ", " + descriptors + " descriptor(s) migrated" : "");

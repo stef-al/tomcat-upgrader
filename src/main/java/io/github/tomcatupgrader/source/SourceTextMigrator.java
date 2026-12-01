@@ -102,7 +102,9 @@ public final class SourceTextMigrator {
             }
         });
         if (converted > 0 || renamed > 0) {
-            ctx.add(Rules.SRC_TEXT.finding(Severity.INFO).file(FileUtil.fileName(root)).fixed(true)
+            // named after the project, also when a copy of it was migrated
+            Path project = ctx.options.project != null ? ctx.options.project : root;
+            ctx.add(Rules.SRC_TEXT.finding(Severity.INFO).file(FileUtil.fileName(project)).fixed(true)
                     .message((ctx.options.dryRun ? "Would update " : "Updated ") + converted + " source/resource "
                             + "file(s)" + (renamed > 0 ? ", " + renamed + " service file rename(s)" : "")).build());
         }

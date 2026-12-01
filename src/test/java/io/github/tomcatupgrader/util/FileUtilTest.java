@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.util.List;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
@@ -53,5 +54,58 @@ class FileUtilTest {
         }
         assertTrue(Files.isSymbolicLink(out.resolve("sub")));
         assertTrue(Files.exists(out.resolve("sub"), LinkOption.NOFOLLOW_LINKS));
+    }
+
+    @Test
+    @EnabledOnOs({OS.LINUX, OS.MAC})
+    void anExistingOutputWithALinkIntoTheInputIsRefused() throws IOException {
+        Path in = Files.createDirectories(temp.resolve("project/src"));
+        Path out = Files.createDirectories(temp.resolve("copy"));
+        Path elsewhere = Files.createDirectories(temp.resolve("logs"));
+        Files.createSymbolicLink(out.resolve("logs"), elsewhere);
+        Files.createSymbolicLink(out.resolve("dangling"), temp.resolve("missing"));
+        FileUtil.requireNoLinksInto(out, List.of(in.getParent()));
+
+        Files.createSymbolicLink(out.resolve("src"), in);
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                () -> FileUtil.requireNoLinksInto(out, List.of(in.getParent())));
+        assertTrue(e.getMessage().contains("leads into the input"), e.getMessage());
+        Files.delete(out.resolve("src"));
+        // a dangling link is followed by a write: one that would create a file in the input counts too
+        Files.createSymbolicLink(out.resolve("new.xml"), in.resolve("new.xml"));
+        assertThrows(IllegalArgumentException.class, () -> FileUtil.requireNoLinksInto(out, List.of(in.getParent())));
+        Files.delete(out.resolve("new.xml"));
+        // a link to a directory that contains the input reaches it too
+        Files.createSymbolicLink(out.resolve("up"), temp);
+        assertThrows(IllegalArgumentException.class, () -> FileUtil.requireNoLinksInto(out, List.of(in.getParent())));
+    }
+
+    @Test
+    @EnabledOnOs({OS.LINUX, OS.MAC})
+    void anExistingOutputWithAHardLinkToAnInputFileIsRefused() throws IOException {
+        Path pom = Files.writeString(Files.createDirectories(temp.resolve("project")).resolve("pom.xml"), "<project/>");
+        Path out = Files.createDirectories(temp.resolve("copy/sub"));
+        Path other = Files.writeString(temp.resolve("other.txt"), "x");
+        Files.createLink(out.resolve("other.txt"), other);
+        FileUtil.requireNoLinksInto(out.getParent(), List.of(pom.getParent()));
+
+        Files.createLink(out.resolve("pom.xml"), pom);
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                () -> FileUtil.requireNoLinksInto(out.getParent(), List.of(pom.getParent())));
+        assertTrue(e.getMessage().contains("hard link"), e.getMessage());
+        assertEquals("<project/>", Files.readString(pom));
+    }
+
+    @Test
+    void copyTreeLeavesOutSkippedDirectories() throws IOException {
+        Path in = Files.createDirectories(temp.resolve("project/src"));
+        Files.writeString(in.resolve("A.java"), "class A {}");
+        Files.writeString(Files.createDirectories(temp.resolve("project/target")).resolve("A.class"), "");
+        Files.writeString(Files.createDirectories(temp.resolve("project/src/target")).resolve("B.txt"), "");
+        Path out = temp.resolve("copy");
+        FileUtil.copyTree(in.getParent(), out, dir -> FileUtil.fileName(dir).equals("target"));
+        assertEquals("class A {}", Files.readString(out.resolve("src/A.java")));
+        assertFalse(Files.exists(out.resolve("target")));
+        assertFalse(Files.exists(out.resolve("src/target")));
     }
 }
