@@ -7,6 +7,8 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Set;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -54,14 +56,12 @@ public final class InstallUpgrader {
      * Marks an output directory that migrate created (or found empty) with the path of that very directory, so that
      * --force may replace what it holds later, and nothing else.
      */
-    static final String MARKER = ".tomcat-upgrader";
+    public static final String MARKER = FileUtil.UPGRADER_METADATA;
     /** Where --force keeps the previous result while the new one is built: put back if the run fails. */
-    static final String PREVIOUS = ".tomcat-upgrader-previous";
+    public static final String PREVIOUS = MARKER + "-previous";
     /** The output directories this run fills, and those of them that hold a previous result to replace. */
     private final List<Path> owned = new ArrayList<>();
     private final List<Path> replaced = new ArrayList<>();
-    /** The output directories whose previous result is in {@link #PREVIOUS} now. */
-    private final List<Path> setAside = new ArrayList<>();
 
     public InstallUpgrader(Options o, Report report) {
         this.o = o;
@@ -360,10 +360,9 @@ public final class InstallUpgrader {
             }
             for (Path p : owned) {
                 Files.createDirectories(p);
-                FileUtil.write(p.resolve(MARKER), "tomcat-upgrader " + io.github.tomcatupgrader.Version.VERSION
-                        + " created this directory as the output of migrate. migrate --force replaces what it holds,\n"
-                        + "except the entries whose names start with a dot, as long as this file names the directory:\n"
-                        + "directory: " + p.toRealPath() + "\n");
+                FileUtil.write(p.resolve(MARKER), "tomcat-upgrader created this directory as the output of migrate. "
+                        + "migrate --force replaces what it holds,\nexcept the entries whose names start with a dot, as "
+                        + "long as this file names the directory:\ndirectory: " + p.toRealPath() + "\n");
             }
         }
     }
@@ -381,9 +380,19 @@ public final class InstallUpgrader {
         return FileUtil.read(marker).lines().anyMatch(expected::equals);
     }
 
-    /** Moves the previous result in {@code dir} into {@link #PREVIOUS}: all of it, or nothing. */
+    /**
+     * Moves the previous result in {@code dir} into {@link #PREVIOUS}, all of it or nothing. On rollback, what the run
+     * wrote there goes (also the entries starting with a dot that it added) and the previous result comes back; on
+     * commit, the previous result goes.
+     */
     private void setAside(Path dir) throws IOException {
         Log.info("Setting the previous result in %s aside until the new one is complete", dir);
+        Set<String> kept = new HashSet<>();
+        for (Path p : FileUtil.list(dir)) {
+            if (FileUtil.fileName(p).startsWith(".")) {
+                kept.add(FileUtil.fileName(p));
+            }
+        }
         Path previous = Files.createDirectory(dir.resolve(PREVIOUS));
         List<Path> moved = new ArrayList<>();
         try {
@@ -400,42 +409,30 @@ public final class InstallUpgrader {
             Files.delete(previous);
             throw new IOException("Could not set the previous result in " + dir + " aside: " + e.getMessage(), e);
         }
-        setAside.add(dir);
+        ctx.replacements.onRollback(() -> {
+            for (Path p : FileUtil.list(dir)) {
+                String name = FileUtil.fileName(p);
+                if (!kept.contains(name) && !name.equals(PREVIOUS)) {
+                    FileUtil.deleteTree(p);
+                }
+            }
+            for (Path p : FileUtil.list(previous)) {
+                Files.move(p, dir.resolve(FileUtil.fileName(p)), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            }
+            Files.delete(previous);
+            Log.info("The previous result in %s is back in place", dir);
+        });
+        ctx.replacements.onCommit(() -> FileUtil.deleteTree(previous));
     }
 
-    /** The run succeeded: removes the previous results that it replaced. */
+    /** The run succeeded: removes what it replaced. */
     public void commit() {
-        for (Path dir : setAside) {
-            try {
-                FileUtil.deleteTree(dir.resolve(PREVIOUS));
-            } catch (IOException | RuntimeException e) {
-                Log.warn("The previous result in %s could not be removed: %s", dir.resolve(PREVIOUS), e.getMessage());
-            }
-        }
-        setAside.clear();
+        ctx.replacements.commit();
     }
 
-    /** The run failed: removes what it wrote where a previous result was, and puts that result back. */
+    /** The run failed: removes what it wrote in place of earlier results, and puts those back. */
     public void rollback() {
-        for (Path dir : setAside) {
-            Path previous = dir.resolve(PREVIOUS);
-            try {
-                for (Path p : FileUtil.list(dir)) {
-                    if (!FileUtil.fileName(p).startsWith(".")) {
-                        FileUtil.deleteTree(p);
-                    }
-                }
-                for (Path p : FileUtil.list(previous)) {
-                    Files.move(p, dir.resolve(FileUtil.fileName(p)), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
-                }
-                Files.delete(previous);
-                Log.info("The previous result in %s is back in place", dir);
-            } catch (IOException | RuntimeException e) {
-                Log.error("The previous result of %s could not be put back (%s): it is in %s", dir, e.getMessage(),
-                        previous);
-            }
-        }
-        setAside.clear();
+        ctx.replacements.rollback();
     }
 
     private void checkOutputDirectory(Path output) throws IOException {
@@ -451,6 +448,7 @@ public final class InstallUpgrader {
      * there, and must not contain links into the inputs.
      */
     private void checkOutputLocation(Path output, boolean empty) throws IOException {
+        FileUtil.requireDirectory(output, output.equals(o.externalAppsDir) ? "--external-apps-dir" : "Output");
         List<Path> inputs = inputs();
         for (Path in : inputs) {
             FileUtil.requireSeparatePaths(in, output);
@@ -469,11 +467,11 @@ public final class InstallUpgrader {
                 }
                 replaced.add(output);
             }
-            if (Files.exists(output.resolve(PREVIOUS), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
-                throw new IOException(output.resolve(PREVIOUS) + " holds a result that an interrupted migration was "
-                        + "replacing: move what it holds back into " + output + ", or remove it, and run again");
-            }
             owned.add(output);
+        }
+        if (Files.exists(output.resolve(PREVIOUS), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException(output.resolve(PREVIOUS) + " holds what an interrupted migration was replacing: "
+                    + "move it back into " + output + ", or remove it, and run again");
         }
         FileUtil.requireNoLinksInto(output, inputs);
     }
@@ -520,7 +518,7 @@ public final class InstallUpgrader {
             ownsHome = true;
             if (o.targetHome != null) {
                 Log.info("Copying %s to %s", o.targetHome, home);
-                FileUtil.copyTree(o.targetHome, home);
+                FileUtil.copyIntoOutput(o.targetHome, home);
             } else {
                 dist.install(ctx.targetVersion, o.targetDist, home, windows);
             }

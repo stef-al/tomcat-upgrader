@@ -28,6 +28,9 @@ import java.util.stream.Stream;
 /** File helpers. Text files are read as UTF-8 and fall back to ISO-8859-1 so no byte is ever lost. */
 public final class FileUtil {
 
+    /** The names of what the upgrader keeps for itself in its outputs start like this: never copied into one. */
+    public static final String UPGRADER_METADATA = ".tomcat-upgrader";
+
     private FileUtil() {
     }
 
@@ -270,6 +273,46 @@ public final class FileUtil {
      * must not lead back into the input.
      */
     public static void copyTree(Path from, Path to, Predicate<Path> skip) throws IOException {
+        copyTree(from, to, skip, file -> false);
+    }
+
+    /**
+     * Copies a Tomcat home or distribution into an output directory. What the upgrader keeps for itself there
+     * ({@link #UPGRADER_METADATA}) is not copied, and the entries of the output whose names start with a dot (which a
+     * replacement keeps) stay as they are.
+     */
+    public static void copyIntoOutput(Path from, Path to) throws IOException {
+        Set<String> kept = new java.util.HashSet<>();
+        for (Path p : list(to)) {
+            if (fileName(p).startsWith(".")) {
+                kept.add(fileName(p));
+            }
+        }
+        Predicate<Path> skip = rel -> fileName(rel).startsWith(UPGRADER_METADATA)
+                || rel.getNameCount() == 1 && kept.contains(fileName(rel));
+        copyTree(from, to, skip, skip);
+    }
+
+    /**
+     * Rejects an output that exists as something other than a directory, or that a file in its path keeps from being
+     * created: read-only, so that a dry run fails where the command would.
+     */
+    public static void requireDirectory(Path output, String what) throws IOException {
+        Path p = output.toAbsolutePath().normalize();
+        while (p != null && !Files.exists(p)) {
+            p = p.getParent();
+        }
+        if (p != null && !Files.isDirectory(p)) {
+            throw new IOException(what + " " + output + (p.equals(output.toAbsolutePath().normalize())
+                    ? " is not a directory" : " cannot be created: " + p + " is not a directory"));
+        }
+    }
+
+    /**
+     * Copies a tree, leaving out the directories that {@code skipDir} and the files that {@code skipFile} accept (both
+     * given relative to {@code from}).
+     */
+    public static void copyTree(Path from, Path to, Predicate<Path> skip, Predicate<Path> skipFile) throws IOException {
         requireSeparatePaths(from, to);
         Path src = from.toRealPath();
         Files.walkFileTree(src, new SimpleFileVisitor<Path>() {
@@ -288,7 +331,7 @@ public final class FileUtil {
             @Override
             public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
                 Path dest = to.resolve(src.relativize(file).toString());
-                if (Files.isRegularFile(file)) {
+                if (Files.isRegularFile(file) && !skipFile.test(src.relativize(file))) {
                     insideOutput(dest);
                     copyFile(file, dest);
                 }

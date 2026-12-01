@@ -761,6 +761,138 @@ class MigrationOutputTest {
         assertEquals(copied, snapshot(copy));
     }
 
+    private static String[] plus(String[] options, String... more) {
+        List<String> all = new ArrayList<>(List.of(options));
+        all.addAll(List.of(more));
+        return all.toArray(new String[0]);
+    }
+
+    /** Runs migrate with the report written to {@code reportDir} (where a failure to write it can be arranged). */
+    private static int migrateReportingTo(Path reportDir, String... options) {
+        return Main.run(plus(plus(new String[] {"migrate"}, options), "--offline", "--no-jvm-probe", "--quiet",
+                "--report-dir", reportDir.toString()));
+    }
+
+    @Test
+    void externalCopiesElsewhereAreReplacedLikeTheOutput() throws IOException {
+        Path home = write("tomcat9/conf/server.xml", SERVER_XML).getParent().getParent();
+        write("tomcat9/bin/catalina.sh", "");
+        Path app = write("ext/shop/index.jsp", JAVAX_JSP + "release 1").getParent();
+        write("ext/shop/old.txt", "only in release 1");
+        write("tomcat9/conf/Catalina/localhost/shop.xml", "<Context docBase=\"" + app + "\"/>");
+        Path external = temp.resolve("external");
+        Path output = temp.resolve("migrated");
+        String[] options = {"--source", home.toString(), "--source-version", "9.0.85", "--target-home",
+            fakeTomcat("tomcat11", "11.0.29").toString(), "--external-apps-dir", external.toString(), "--output",
+            output.toString()};
+        assertEquals(0, run(with("migrate", options)));
+        assertTrue(Files.readString(external.resolve("shop/index.jsp")).endsWith("release 1"));
+
+        // release 2, with a file less
+        write("ext/shop/index.jsp", JAVAX_JSP + "release 2");
+        Files.delete(app.resolve("old.txt"));
+        List<String> outputBefore = snapshot(output);
+        List<String> externalBefore = snapshot(external);
+        Path blocked = write("blocked", "a file where the report directory would go");
+        assertEquals(1, migrateReportingTo(blocked.resolve("report"), plus(options, "--force")));
+        assertEquals(outputBefore, snapshot(output), "the failed run put the output back");
+        assertEquals(externalBefore, snapshot(external), "and the copy of the application");
+
+        assertEquals(0, run(with("migrate", plus(options, "--force"))));
+        assertTrue(Files.readString(external.resolve("shop/index.jsp")).endsWith("release 2"));
+        assertFalse(Files.exists(external.resolve("shop/old.txt")), "nothing of the earlier copy stays");
+        assertFalse(Files.exists(external.resolve(".tomcat-upgrader-previous")));
+
+        // another migration that shares the directory leaves this copy alone
+        Path second = temp.resolve("second");
+        String[] other = {"--source", home.toString(), "--source-version", "9.0.85", "--target-home",
+            temp.resolve("tomcat11").toString(), "--external-apps-dir", external.toString(), "--output",
+            second.toString()};
+        int planned = run(with("analyze", other));
+        List<String> plan = findings();
+        assertEquals(planned, run(with("migrate", other)));
+        assertEquals(plan, findings());
+        assertTrue(Files.readString(external.resolve("shop/index.jsp")).endsWith("release 2"));
+        assertTrue(Files.readString(second.resolve("conf/Catalina/localhost/shop.xml"))
+                .contains(external.resolve("Catalina-localhost/shop").toString()));
+
+        // without --force, a copy of an earlier migration is not replaced, also when its output is gone
+        FileUtil.deleteTree(output);
+        assertEquals(1, run(with("analyze", options)));
+        assertEquals(1, run(with("migrate", options)));
+        assertTrue(Files.readString(external.resolve("shop/index.jsp")).endsWith("release 2"));
+
+        // an application that the installation no longer has: its copy goes with the rest of the earlier result
+        Files.delete(home.resolve("conf/Catalina/localhost/shop.xml"));
+        assertEquals(0, run(with("migrate", plus(options, "--force"))));
+        assertFalse(Files.exists(external.resolve("shop")));
+        assertFalse(Files.readString(external.resolve(".tomcat-upgrader")).contains("copy: shop "));
+        assertTrue(Files.isDirectory(external.resolve("Catalina-localhost/shop")), "the other migration's copy stays");
+    }
+
+    @Test
+    void dotEntriesOfTheOutputStayAndMarkersAreNotCopied() throws IOException {
+        Path home = write("tomcat9/conf/server.xml", SERVER_XML).getParent().getParent();
+        write("tomcat9/bin/catalina.sh", "");
+        javaxApp("tomcat9/webapps/shop");
+        // a Tomcat that an earlier migration made, used as --target-home
+        Path target = fakeTomcat("tomcat11", "11.0.29");
+        write("tomcat11/.deployment-settings", "template");
+        write("tomcat11/.tomcat-upgrader", "directory: " + target.toRealPath() + "\n");
+        write("tomcat11/.tomcat-upgrader-previous/webapps/old/index.html", "left by an interrupted run");
+        Path output = temp.resolve("migrated");
+        String[] options = {"--source", home.toString(), "--source-version", "9.0.85", "--target-home",
+            target.toString(), "--output", output.toString()};
+        assertEquals(0, run(with("migrate", options)));
+        assertEquals("template", Files.readString(output.resolve(".deployment-settings")), "the output had none");
+        assertTrue(Files.readString(output.resolve(".tomcat-upgrader")).contains("directory: " + output.toRealPath()));
+        assertFalse(Files.exists(output.resolve(".tomcat-upgrader-previous")), "not the target's leftovers");
+
+        write("migrated/.deployment-settings", "mine");
+        List<String> before = snapshot(output);
+        Path blocked = write("blocked", "a file where the report directory would go");
+        assertEquals(1, migrateReportingTo(blocked.resolve("report"), plus(options, "--force")));
+        assertEquals(before, snapshot(output));
+        assertEquals(0, run(with("migrate", plus(options, "--force"))));
+        assertEquals("mine", Files.readString(output.resolve(".deployment-settings")));
+        assertEquals(0, run(with("migrate", plus(options, "--force"))), "still an output of migrate");
+
+        Files.delete(output.resolve(".deployment-settings"));
+        before = snapshot(output);
+        assertEquals(1, migrateReportingTo(blocked.resolve("report"), plus(options, "--force")));
+        assertEquals(before, snapshot(output), "what the failed run added went again");
+    }
+
+    @Test
+    void outputsThatAreNotDirectoriesFailInDryRunsToo() throws IOException {
+        Path home = write("tomcat9/conf/server.xml", SERVER_XML).getParent().getParent();
+        write("tomcat9/bin/catalina.sh", "");
+        Path target = fakeTomcat("tomcat11", "11.0.29");
+        Path file = write("output.txt", "a file");
+        for (Path output : new Path[] {file, file.resolve("below")}) {
+            String[] options = {"--source", home.toString(), "--source-version", "9.0.85", "--target-home",
+                target.toString(), "--output", output.toString()};
+            assertEquals(1, run(with("migrate", options)), output.toString());
+            assertEquals(1, run(with("migrate", plus(options, "--dry-run"))), output.toString());
+            assertEquals(1, run(with("analyze", options)), output.toString());
+            String[] external = {"--source", home.toString(), "--source-version", "9.0.85", "--target-home",
+                target.toString(), "--external-apps-dir", output.toString(), "--output",
+                temp.resolve("out").toString()};
+            assertEquals(1, run(with("migrate", plus(external, "--dry-run"))), output.toString());
+            assertEquals(1, run(with("migrate", external)), output.toString());
+        }
+        Path project = write("project/src/main/java/a/A.java", "class A {}").getParent().getParent().getParent()
+                .getParent().getParent();
+        assertEquals(1, run("source", "--project", project.toString(), "--output", file.toString()));
+        assertEquals(1, run("source", "--project", project.toString(), "--output", file.toString(), "--dry-run"));
+        Path dockerfile = write("context/Dockerfile", "FROM tomcat:9.0.85\n");
+        assertEquals(1, run("container", "--dockerfile", dockerfile.toString(), "--output", file.toString(),
+                "--target", "11.0.29"));
+        assertEquals(1, run("container", "--dockerfile", dockerfile.toString(), "--output", file.toString(),
+                "--target", "11.0.29", "--dry-run"));
+        assertEquals("a file", Files.readString(file));
+    }
+
     @Test
     void forceTakesNothingThatMigrateDidNotCreate() throws IOException {
         Path home = write("tomcat9/conf/server.xml", SERVER_XML).getParent().getParent();

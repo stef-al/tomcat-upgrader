@@ -572,6 +572,45 @@ if want opentext; then
     tcu migrate --source "$S" --output "$O-copy" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" --force
     check "--force refuses a copy of an output (not created there)" rc_is 1
     check "--force leaves the copy alone" test "$(tree_sum "$O-copy")" = "$COPY"
+    # copies of external applications in a directory of their own are replaced like the output: a copy of the
+    # installation with its own OTDS, which gets a new release between the runs
+    X="$OUT/$CURRENT-ext-src"
+    cp -a "$S" "$X"
+    cp -a "$(dirname "$S")/opentext/otds/otdsws" "$OUT/$CURRENT-otdsws"
+    sed -i "s|docBase=\"[^\"]*\"|docBase=\"$OUT/$CURRENT-otdsws\"|" "$X/conf/Catalina/localhost/otdsws.xml"
+    printf 'release 1' > "$OUT/$CURRENT-otdsws/release.txt"
+    E="$OUT/$CURRENT-external"
+    tcu migrate --source "$X" --output "$O-ext" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" \
+        --external-apps-dir "$E"
+    check "--external-apps-dir: OTDS converted there" exists "$E/$CURRENT-otdsws/release.txt"
+    check "--external-apps-dir: the descriptor points there" has "$O-ext/conf/Catalina/localhost/otdsws.xml" \
+        "$E/$CURRENT-otdsws"
+    EXT=$(tree_sum "$E")
+    OUTPUT=$(tree_sum "$O-ext")
+    rm "$OUT/$CURRENT-otdsws/release.txt"
+    printf 'release 2' > "$OUT/$CURRENT-otdsws/release2.txt"
+    printf 'a file' > "$OUT/$CURRENT-blocked"
+    tcu migrate --source "$X" --output "$O-ext" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" \
+        --external-apps-dir "$E" --force --report-dir "$OUT/$CURRENT-blocked/report"
+    check "--external-apps-dir: a run that fails at the end" rc_is 1
+    check "--external-apps-dir: leaves the output as it was" test "$(tree_sum "$O-ext")" = "$OUTPUT"
+    check "--external-apps-dir: and the earlier release of OTDS" test "$(tree_sum "$E")" = "$EXT"
+    tcu migrate --source "$X" --output "$O-ext" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" \
+        --external-apps-dir "$E" --force
+    check "--external-apps-dir: rerun succeeded" rc_is 0
+    check "--external-apps-dir: the new release is there" exists "$E/$CURRENT-otdsws/release2.txt"
+    check "--external-apps-dir: nothing of the earlier release stays" absent "$E/$CURRENT-otdsws/release.txt"
+    check "--external-apps-dir: nothing set aside is left" absent "$E/.tomcat-upgrader-previous"
+    FIRST=$(tree_sum "$E/$CURRENT-otdsws")
+    tcu migrate --source "$X" --output "$O-ext2" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" \
+        --external-apps-dir "$E"
+    check "--external-apps-dir: a second migration may share the directory" rc_is 0
+    check "--external-apps-dir: its copy goes elsewhere" has "$O-ext2/conf/Catalina/localhost/otdsws.xml" \
+        "$E/Catalina-localhost/$CURRENT-otdsws"
+    check "--external-apps-dir: the first copy stays" test "$(tree_sum "$E/$CURRENT-otdsws")" = "$FIRST"
+    tcu migrate --dry-run --source "$S" --output "$OUT/$CURRENT-blocked" --target-home "$TC11_HOME" \
+        --java-home "$TARGET_JAVA"
+    check "a dry run into a file fails like the migration" rc_is 1
     mkdir -p "$OUT/$CURRENT-unowned"
     printf 'mine' > "$OUT/$CURRENT-unowned/notes.txt"
     tcu migrate --dry-run --source "$S" --output "$OUT/$CURRENT-unowned" --target-home "$TC11_HOME" \

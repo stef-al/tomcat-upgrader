@@ -92,6 +92,8 @@ public final class WebappMigrator {
     private final Map<Path, Path> destinations = new java.util.HashMap<>();
     /** Migrates context descriptors that lie outside conf/&lt;engine&gt;/&lt;host&gt;. */
     private final io.github.tomcatupgrader.config.ConfMigrator descriptors;
+    /** The copies in a directory given with --external-apps-dir, which other migrations may use as well. */
+    private ExternalCopies externals;
 
     public WebappMigrator(MigrationContext ctx, Path srcBase, Path srcConf, Path outBase, Path outConf,
             Map<String, String> pathMap) {
@@ -317,6 +319,11 @@ public final class WebappMigrator {
         return false;
     }
 
+    /** Whether {@code dest} can take the copy of {@code src}: free in this run, and not someone else's on disk. */
+    private boolean usable(Path dest, Path src) {
+        return free(dest, src) && (externals == null || externals.usable(dest));
+    }
+
     /** Whether {@code dest} is free for {@code src}. */
     private boolean free(Path dest, Path src) {
         Path first = destinations.get(destinationKey(dest));
@@ -415,6 +422,9 @@ public final class WebappMigrator {
 
     public void migrateAll(String sourceServerXml, Path targetHome) throws IOException {
         List<HostInfo> hosts = hosts(sourceServerXml);
+        if (ctx.options.externalAppsDir != null) {
+            externals = new ExternalCopies(ctx, externalDir(), outBase);
+        }
         // descriptors outside conf/<engine>/<host> are copied into the new installation first: the steps below edit
         // or disable those copies, never the old files
         Set<Path> copied = new java.util.HashSet<>();
@@ -442,6 +452,9 @@ public final class WebappMigrator {
             }
             legacyUsed |= legacyApps(h, staged);
             removeUnusedStockApps(h, present);
+        }
+        if (externals != null) {
+            externals.retireTheOthers();
         }
         if (legacyUsed) {
             ensureMigrationToolInLib();
@@ -617,6 +630,10 @@ public final class WebappMigrator {
         if (placed && !claim(toLegacy ? legacyDir : dest, a, label, sum)) {
             return false;
         }
+        if (placed && a.external && externals != null) {
+            // an earlier copy there is replaced like the output: set aside until the run succeeds
+            externals.prepare(dest);
+        }
         if (mode == Options.AppsMode.SKIP) {
             sum.action = "skipped (--apps skip)";
             disableDescriptor(a, Rules.APP_CONVERTED, "the application is skipped (--apps skip)");
@@ -765,17 +782,18 @@ public final class WebappMigrator {
 
     /**
      * Where the copy of an external application goes: external-apps/&lt;file name&gt;, or below a directory of its
-     * Host when another application has that name (Tomcat does not deploy from there: the descriptor points to it).
+     * Host when another application has that name or the directory holds something else there that is not ours to
+     * replace (Tomcat does not deploy from there: the descriptor points to it).
      */
     private Path externalDest(AppEntry a) {
         String fn = FileUtil.fileName(a.src);
         Path dest = externalDir().resolve(fn);
-        if (free(dest, a.src)) {
+        if (usable(dest, a.src)) {
             return dest;
         }
         String name = deploymentName(fn);
         dest = externalDir().resolve(a.host.id).resolve(fn);
-        for (int n = 2; !free(dest, a.src); n++) {
+        for (int n = 2; !usable(dest, a.src); n++) {
             dest = externalDir().resolve(a.host.id).resolve(name + "-" + n + fn.substring(name.length()));
         }
         return dest;

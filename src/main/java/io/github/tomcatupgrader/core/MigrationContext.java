@@ -31,6 +31,9 @@ public final class MigrationContext {
 
     public final Options options;
     public final Report report;
+    /** What the run replaces in place: kept aside until it succeeds, put back if it fails. */
+    public final io.github.tomcatupgrader.util.Replacements replacements =
+            new io.github.tomcatupgrader.util.Replacements();
     public TomcatInstallation source;
     public TomcatVersion sourceVersion;
     public TomcatVersion targetVersion;

@@ -47,6 +47,7 @@ public final class SourceMigrator {
         if (!o.inPlace && o.output != null) {
             // read-only checks, in a dry run too, so that it fails where the migration would
             Path out = o.output.toAbsolutePath().normalize();
+            FileUtil.requireDirectory(out, "Output");
             FileUtil.requireSeparatePaths(project, out);
             if (Files.exists(out) && !FileUtil.list(out).isEmpty() && !o.force) {
                 throw new IOException("Output " + out + " is not empty (use --force)");

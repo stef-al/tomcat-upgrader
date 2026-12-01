@@ -279,6 +279,7 @@ public final class Main {
         ContainerMigrator cm = new ContainerMigrator(ctx);
         if (o.output != null) {
             // read-only checks, in a dry run too, so that it fails where the migration would
+            FileUtil.requireDirectory(o.output, "Output");
             for (Path input : o.kubernetesPaths) {
                 FileUtil.requireSeparatePaths(input, o.output.resolve("k8s"));
                 if (o.dockerfile != null) {
@@ -606,6 +607,7 @@ public final class Main {
                 "           [--vendor-apps auto|convert|legacy|copy|skip]   OpenText applications (auto: like the",
                 "           others, with a warning where OpenText does not support the result) [--no-vendor-checks]",
                 "           [--preserve-behavior] [--windows-service-export FILE.reg] [--systemd-unit FILE]",
+                "           [--external-apps-dir DIR] [--force: replace a previous result of migrate]",
                 "  verify   --home CATALINA_HOME [--base CATALINA_BASE] [--java-home JDK] [--probe /path]",
                 "",
                 "Single artifacts:",
