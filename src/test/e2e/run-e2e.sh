@@ -542,6 +542,53 @@ if want opentext; then
     check "--no-vendor-checks: dry run planned exactly what the migration did" same_plan "$O-nochecks"
     check "--no-vendor-checks: no OpenText findings" lacks "$R" "O90[0-9]"
     check "--no-vendor-checks: applications converted like any other" exists "$O-nochecks/webapps/cws"
+    plan "$O-appskip" --source "$S" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" --no-vendor-checks \
+        --apps skip
+    tcu migrate --source "$S" --output "$O-appskip" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" \
+        --no-vendor-checks --apps skip
+    check "--apps skip: dry run planned exactly what the migration did" same_plan "$O-appskip"
+    check "--apps skip: no application copied" absent "$O-appskip/webapps/cws"
+    check "--apps skip: OTDS descriptor not active" absent "$O-appskip/conf/Catalina/localhost/otdsws.xml"
+    check "--apps skip: OTDS descriptor disabled" exists "$O-appskip/conf/Catalina/localhost/otdsws.xml.disabled"
+    # --force replaces a previous result: nothing of the default run survives a rerun that skips the applications
+    cp -a "$O" "$O-again"
+    tcu migrate --source "$S" --output "$O-again" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" \
+        --vendor-apps skip
+    check "rerun without --force refused" rc_is 1
+    tcu migrate --source "$S" --output "$O-again" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" \
+        --vendor-apps skip --force
+    check "--force: rerun succeeded" rc_is 0
+    check "--force: CWS of the earlier run is gone" absent "$O-again/webapps/cws"
+    check "--force: OTDS descriptor disabled" exists "$O-again/conf/Catalina/localhost/otdsws.xml.disabled"
+    check "--force: OTDS copy of the earlier run is gone" absent "$O-again/external-apps/otdsws"
+    # an xmlBase outside CATALINA_BASE: the descriptors are copied before they change, the old ones stay as they are
+    X="$OUT/$CURRENT-xmlbase-src"
+    D="$OUT/$CURRENT-descriptors"
+    cp -a "$S" "$X"
+    mkdir -p "$D"
+    mv "$X/conf/Catalina/localhost/otdsws.xml" "$D/"
+    chmod a-w "$D/otdsws.xml"
+    sed -i "s|<Host name=\"localhost\" |<Host name=\"localhost\" xmlBase=\"$D\" |" "$X/conf/server.xml"
+    DESCRIPTORS=$(tree_sum "$D")
+    plan "$O-xmlbase" --source "$X" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA"
+    tcu migrate --source "$X" --output "$O-xmlbase" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" --verify \
+        --probe /otdsws/health
+    R="$O-xmlbase/upgrade-report/migration-report.md"
+    check "xmlBase: dry run planned exactly what the migration did" same_plan "$O-xmlbase"
+    check "xmlBase: the old descriptors are unchanged" test "$(tree_sum "$D")" = "$DESCRIPTORS"
+    check "xmlBase: descriptors copied into the new conf/" exists "$O-xmlbase/conf/xmlbase-Catalina-localhost/otdsws.xml"
+    check "xmlBase: the Host points there" has "$O-xmlbase/conf/server.xml" 'xmlBase="conf/xmlbase-Catalina-localhost"'
+    check "xmlBase: the copy points to the converted OTDS" has \
+        "$O-xmlbase/conf/xmlbase-Catalina-localhost/otdsws.xml" "$O-xmlbase/external-apps/otdsws"
+    check "xmlBase: OTDS deployed through the copied descriptor" has "$R" "GET /otdsws/health -> HTTP 200"
+    tcu migrate --source "$X" --output "$O-xmlbase-skip" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" \
+        --vendor-apps skip
+    check "xmlBase, --vendor-apps skip: exit code 0" rc_is 0
+    check "xmlBase, --vendor-apps skip: the old descriptors are unchanged" test "$(tree_sum "$D")" = "$DESCRIPTORS"
+    check "xmlBase, --vendor-apps skip: copied descriptor disabled" \
+        exists "$O-xmlbase-skip/conf/xmlbase-Catalina-localhost/otdsws.xml.disabled"
+    check "xmlBase, --vendor-apps skip: no active descriptor" \
+        absent "$O-xmlbase-skip/conf/xmlbase-Catalina-localhost/otdsws.xml"
     # OpenText applications staged in webapps-javaee of a Tomcat 10.1, converted ahead of time on the way to 11
     plan "$OUT/$CURRENT-101" --source "$S" --target-home "$TC101_HOME" --java-home "$TARGET_JAVA" \
         --vendor-apps legacy

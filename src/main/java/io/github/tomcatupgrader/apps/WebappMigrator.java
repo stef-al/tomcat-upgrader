@@ -52,6 +52,12 @@ public final class WebappMigrator {
         public Path srcLegacyAppBase;
         public Path outLegacyAppBase;
         public Path srcXmlBase;
+        /** The xmlBase of the old Host, when it had one. */
+        String xmlBase;
+        /** Where the context descriptors of the new Host are. */
+        public Path outXmlBase;
+        /** The descriptors are not in conf/&lt;engine&gt;/&lt;host&gt;, which the configuration step migrates. */
+        boolean copyDescriptors;
         /** Engine and host, for directory names: host names are unique within an engine only. */
         String id;
         /** The legacy app base was not configured, so Tomcat uses webapps-javaee. */
@@ -84,9 +90,13 @@ public final class WebappMigrator {
     private final Map<Path, Map<String, String>> pendingXmlPatches = new LinkedHashMap<>();
     /** Where applications were written, and from where: two different ones must not share a destination. */
     private final Map<Path, Path> destinations = new java.util.HashMap<>();
+    /** Migrates context descriptors that lie outside conf/&lt;engine&gt;/&lt;host&gt;. */
+    private final io.github.tomcatupgrader.config.ConfMigrator descriptors;
 
-    public WebappMigrator(MigrationContext ctx, Path srcBase, Path srcConf, Path outBase, Path outConf) {
+    public WebappMigrator(MigrationContext ctx, Path srcBase, Path srcConf, Path outBase, Path outConf,
+            Map<String, String> pathMap) {
         this.ctx = ctx;
+        this.descriptors = new io.github.tomcatupgrader.config.ConfMigrator(ctx, pathMap);
         this.converter = new AppConverter(ctx);
         this.analyzer = new AppAnalyzer(ctx);
         this.srcBase = srcBase;
@@ -110,8 +120,17 @@ public final class WebappMigrator {
                 hi.srcAppBase = ab.isAbsolute() ? ab : srcBase.resolve(hi.appBase).normalize();
                 hi.outAppBase = outside(ab) ? null : outBase.resolve(hi.appBase).normalize();
                 String xmlBase = h.attr("xmlBase");
-                hi.srcXmlBase = xmlBase != null ? srcBase.resolve(ctx.resolve(xmlBase))
-                        : srcConf.resolve(hi.engine).resolve(hi.name);
+                if (xmlBase == null) {
+                    hi.srcXmlBase = srcConf.resolve(hi.engine).resolve(hi.name);
+                    hi.outXmlBase = outConf.resolve(hi.engine).resolve(hi.name);
+                } else {
+                    // Tomcat resolves a relative xmlBase against CATALINA_BASE; an absolute one may be anywhere
+                    hi.xmlBase = ctx.resolve(xmlBase);
+                    Path xb = Paths.get(hi.xmlBase);
+                    hi.srcXmlBase = xb.isAbsolute() ? xb : srcBase.resolve(xb).normalize();
+                    hi.outXmlBase = outside(xb) ? null : mapOut(hi.srcXmlBase);
+                    hi.copyDescriptors = !inHostConf(hi.srcXmlBase);
+                }
                 // Tomcat 10 and later deploy javax applications from here, converting them first
                 hi.defaultLegacyAppBase = h.attr("legacyAppBase") == null;
                 hi.legacyAppBase = ctx.resolve(h.attr("legacyAppBase", "webapps-javaee"));
@@ -150,7 +169,23 @@ public final class WebappMigrator {
                 taken.add(dirKey(hi.outLegacyAppBase));
             }
         }
+        Set<String> xmlBases = new java.util.HashSet<>();
         for (HostInfo hi : out) {
+            if (hi.outXmlBase != null) {
+                xmlBases.add(dirKey(hi.outXmlBase));
+            }
+        }
+        for (HostInfo hi : out) {
+            if (hi.outXmlBase == null) {
+                // the descriptors are copied into the new conf/ before anything edits or disables them
+                String name = "xmlbase-" + hi.id;
+                for (int n = 2; !xmlBases.add(dirKey(outConf.resolve(name))); n++) {
+                    name = "xmlbase-" + hi.id + "-" + n;
+                }
+                hi.outXmlBase = outConf.resolve(name);
+                hi.copyDescriptors = true;
+                relocate(hi, "xmlBase", hi.xmlBase, "conf/" + name, hi.outXmlBase, "context descriptors");
+            }
             if (hi.outAppBase == null) {
                 String name = generated("appbase-", hi, taken);
                 hi.outAppBase = outBase.resolve(name);
@@ -188,6 +223,42 @@ public final class WebappMigrator {
     /** Compares directories the way a case-insensitive file system would, to stay clear of both kinds. */
     private static String dirKey(Path dir) {
         return dir.toAbsolutePath().normalize().toString().toLowerCase(java.util.Locale.ROOT);
+    }
+
+    /** Where a path of the old CATALINA_BASE or its conf directory is in the new installation; null for others. */
+    private Path mapOut(Path p) {
+        Path n = p.toAbsolutePath().normalize();
+        Path conf = srcConf.toAbsolutePath().normalize();
+        Path base = srcBase.toAbsolutePath().normalize();
+        // CATALINA_BASE/conf is the conf directory, also where it links elsewhere (/etc/tomcat9 on Debian)
+        for (Path c : List.of(conf, base.resolve("conf"))) {
+            if (n.startsWith(c)) {
+                return outConf.resolve(c.relativize(n).toString()).normalize();
+            }
+        }
+        return n.startsWith(base) ? outBase.resolve(base.relativize(n).toString()).normalize() : null;
+    }
+
+    /** Whether {@code dir} is a conf/&lt;engine&gt;/&lt;host&gt; directory, whose descriptors the configuration step migrates. */
+    private boolean inHostConf(Path dir) {
+        Path n = dir.toAbsolutePath().normalize();
+        for (Path c : List.of(srcConf.toAbsolutePath().normalize(), srcBase.toAbsolutePath().normalize()
+                .resolve("conf"))) {
+            if (n.startsWith(c) && c.relativize(n).getNameCount() == 2) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** The descriptor of {@code a} in the new installation. */
+    private Path outDescriptor(AppEntry a) {
+        return a.host.outXmlBase.resolve(FileUtil.fileName(a.descriptor));
+    }
+
+    /** A descriptor of the old installation as findings name it: relative to conf/ when inside. */
+    private String descriptorLabel(Path d) {
+        return d.startsWith(srcConf) ? FileUtil.rel(srcConf, d) : shown(d);
     }
 
     /** An app base outside CATALINA_BASE: the migration must not write there, nor the new Host deploy from there. */
@@ -344,6 +415,14 @@ public final class WebappMigrator {
 
     public void migrateAll(String sourceServerXml, Path targetHome) throws IOException {
         List<HostInfo> hosts = hosts(sourceServerXml);
+        // descriptors outside conf/<engine>/<host> are copied into the new installation first: the steps below edit
+        // or disable those copies, never the old files
+        Set<Path> copied = new java.util.HashSet<>();
+        for (HostInfo h : hosts) {
+            if (h.copyDescriptors && copied.add(h.outXmlBase)) {
+                descriptors.migrateDescriptors(h.srcXmlBase, h.outXmlBase, shown(h.srcXmlBase));
+            }
+        }
         boolean legacyUsed = false;
         for (HostInfo h : hosts) {
             Set<String> present = new LinkedHashSet<>();
@@ -455,7 +534,7 @@ public final class WebappMigrator {
         String newPkg = pkg.replaceAll("tomcat\\d+", "tomcat" + ctx.targetVersion.major());
         sum.namespace = "stock";
         sum.action = "provided by the " + newPkg + " package";
-        ctx.add(Rules.STOCK_WEBAPP.finding(Severity.INFO).file(FileUtil.rel(srcConf, a.descriptor)).message("'"
+        ctx.add(Rules.STOCK_WEBAPP.finding(Severity.INFO).file(descriptorLabel(a.descriptor)).message("'"
                 + a.name + "' comes from the " + pkg + " package; install " + newPkg + " (the context descriptor now "
                 + "points to its files)").build());
         ctx.report.addApp(sum);
@@ -540,6 +619,9 @@ public final class WebappMigrator {
         }
         if (mode == Options.AppsMode.SKIP) {
             sum.action = "skipped (--apps skip)";
+            disableDescriptor(a, Rules.APP_CONVERTED, "the application is skipped (--apps skip)");
+            ctx.report.addApp(sum);
+            return false;
         } else if (a.external && !convert) {
             // nothing to convert: the application stays where it is and the descriptor keeps pointing to it
             sum.action = "kept in place (no conversion needed)";
@@ -587,8 +669,8 @@ public final class WebappMigrator {
             sum.action = ctx.options.dryRun ? "would be converted to jakarta" : "converted to jakarta";
             // planned in a dry run: the report lists it with the other automatic changes
             ctx.add(Rules.APP_CONVERTED.finding(Severity.INFO).file(label).fixed(true)
-                    .message((ctx.options.dryRun ? "Would convert " : "Converted ") + a.name + " (javax packages: "
-                            + ArchiveScanner.summarize(scan.javaxPackages, 6) + ")").build());
+                    .message((ctx.options.dryRun ? "Would convert " : "Converted ") + a.name + " ("
+                            + scan.javaxEvidence(6) + ")").build());
         }
         if (a.external && mode != Options.AppsMode.SKIP) {
             sum.output = dest.toString();
@@ -596,8 +678,7 @@ public final class WebappMigrator {
                     + "the installation; the migrated copy is " + dest + " and the context descriptor now points to it")
                     .build());
             if (a.descriptor != null) {
-                Path outDesc = outConf.resolve(FileUtil.rel(srcConf, a.descriptor));
-                pendingXmlPatches.computeIfAbsent(outDesc, k -> new LinkedHashMap<>()).put("Context@docBase",
+                pendingXmlPatches.computeIfAbsent(outDescriptor(a), k -> new LinkedHashMap<>()).put("Context@docBase",
                         dest.toString());
             }
         } else {
@@ -660,11 +741,11 @@ public final class WebappMigrator {
      */
     private void disableDescriptor(AppEntry a, io.github.tomcatupgrader.rules.Rule rule, String why)
             throws IOException {
-        if (a.descriptor == null || !a.descriptor.startsWith(srcConf)) {
+        if (a.descriptor == null) {
             return;
         }
-        String rel = FileUtil.rel(srcConf, a.descriptor);
-        Path out = outConf.resolve(rel);
+        String rel = descriptorLabel(a.descriptor);
+        Path out = outDescriptor(a);
         boolean migrated = Files.isRegularFile(out);
         if (!ctx.options.dryRun && migrated) {
             Files.move(out, out.resolveSibling(FileUtil.fileName(out) + ".disabled"),
@@ -806,11 +887,13 @@ public final class WebappMigrator {
             }
             if (mode == Options.AppsMode.SKIP) {
                 sum.action = "skipped (--apps skip)";
+                disableDescriptor(a, Rules.APP_CONVERTED, "the application is skipped (--apps skip)");
                 ctx.report.addApp(sum);
                 continue;
             }
-            if (mode == Options.AppsMode.CONVERT && javax) {
-                // converted ahead of time into the app base, where Tomcat would have put its conversion
+            if (mode == Options.AppsMode.CONVERT) {
+                // converted ahead of time into the app base, where Tomcat would have put its conversion: by the same
+                // tool, which leaves what needs no conversion as it is
                 Path dest = h.outAppBase.resolve(fn);
                 if (!claim(dest, a, label, sum)) {
                     continue;
@@ -822,13 +905,14 @@ public final class WebappMigrator {
                 } else {
                     converter.planDescriptors(p, label, true);
                 }
-                sum.action = (ctx.options.dryRun ? "would be converted" : "converted") + " to jakarta into "
+                sum.action = (javax ? (ctx.options.dryRun ? "would be converted" : "converted") + " to jakarta into "
+                        : (ctx.options.dryRun ? "would be placed" : "placed") + " (nothing to convert) in ")
                         + FileUtil.rel(outBase, h.outAppBase);
                 sum.output = FileUtil.rel(outBase, dest);
                 ctx.add(Rules.APP_CONVERTED.finding(Severity.INFO).file(label).fixed(true).message((ctx.options.dryRun
                         ? "Would convert " : "Converted ") + a.name + " ahead of time into " + FileUtil.rel(outBase,
-                        h.outAppBase) + "/ instead of leaving it to Tomcat (javax packages: "
-                        + ArchiveScanner.summarize(scan.javaxPackages, 6) + ")").build());
+                        h.outAppBase) + "/ instead of leaving it to Tomcat (" + (javax ? scan.javaxEvidence(6)
+                        : "no javax references found") + ")").build());
                 ctx.report.addApp(sum);
                 continue;
             }

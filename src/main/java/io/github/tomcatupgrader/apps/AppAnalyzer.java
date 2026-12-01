@@ -35,7 +35,8 @@ public final class AppAnalyzer {
     }
 
     public static Namespace namespace(ArchiveScanner.Result r) {
-        boolean x = !r.javaxPackages.isEmpty() || !r.jspJavax.isEmpty();
+        // configuration files count too: the migration tool converts their javax references as well
+        boolean x = !r.javaxPackages.isEmpty() || !r.jspJavax.isEmpty() || !r.textFilesWithJavax.isEmpty();
         boolean j = !r.jakartaPackages.isEmpty();
         if (x && j) {
             return Namespace.MIXED;
@@ -89,10 +90,9 @@ public final class AppAnalyzer {
         sum.embeddedTomcatVersion = embeddedTomcatVersion(r);
 
         if (!converted && ns == Namespace.MIXED) {
-            ctx.add(Rules.APP_MIXED.finding(Severity.WARNING).file(label).message("Uses both javax "
-                    + ArchiveScanner.summarize(r.javaxPackages, 5) + " and jakarta "
-                    + ArchiveScanner.summarize(r.jakartaPackages, 5) + " packages; the javax parts will be converted")
-                    .build());
+            ctx.add(Rules.APP_MIXED.finding(Severity.WARNING).file(label).message("Uses both javax ("
+                    + r.javaxEvidence(5) + ") and jakarta (packages " + ArchiveScanner.summarize(r.jakartaPackages, 5)
+                    + "); the javax parts will be converted").build());
             risk++;
         }
         if (sb != null && !converted) {

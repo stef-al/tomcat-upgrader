@@ -50,6 +50,11 @@ public final class InstallUpgrader {
     private Path finalBase;
     private String newPackage;
     private final Map<String, String> pathMap = new LinkedHashMap<>();
+    /** Marks a directory that migrate wrote, so that --force may replace it. */
+    static final String MARKER = ".tomcat-upgrader";
+    /** The output directories this run creates, and those of them that hold a previous result to replace. */
+    private final List<Path> owned = new ArrayList<>();
+    private final List<Path> replaced = new ArrayList<>();
 
     public InstallUpgrader(Options o, Report report) {
         this.o = o;
@@ -94,7 +99,8 @@ public final class InstallUpgrader {
         planOutput();
         report.meta("Target version", ctx.targetVersion + " (" + ctx.targetVersion.eeLevel() + ", Servlet "
                 + ctx.targetVersion.servletSpec() + ")");
-        report.meta("Output", o.dryRun ? "(analysis only, nothing written)" : outRoot);
+        report.meta("Output", o.dryRun ? "(analysis only, nothing written)" : replaced.isEmpty() ? outRoot
+                : outRoot + " (the previous result there was replaced)");
         generalFindings();
 
         if (!o.dryRun) {
@@ -146,7 +152,7 @@ public final class InstallUpgrader {
         }
 
         Log.step("Migrating web applications");
-        new WebappMigrator(ctx, src.base, src.conf, ctx.outBase, outConf).migrateAll(
+        new WebappMigrator(ctx, src.base, src.conf, ctx.outBase, outConf, pathMap).migrateAll(
                 FileUtil.read(src.conf.resolve("server.xml")), stockHome);
         Path migratedServerXml = outConf.resolve("server.xml");
         if (o.vendorChecks) {
@@ -334,6 +340,41 @@ public final class InstallUpgrader {
         }
         report.meta("New CATALINA_HOME", finalHome);
         report.meta("New CATALINA_BASE", finalBase);
+        if (!o.dryRun) {
+            // --force: a previous result is replaced, not written over, so that nothing of it stays behind
+            for (Path p : replaced) {
+                Log.info("Replacing the previous result in %s", p);
+                FileUtil.clearDirectory(p);
+            }
+            for (Path p : owned) {
+                Files.createDirectories(p);
+                FileUtil.write(p.resolve(MARKER), "tomcat-upgrader " + io.github.tomcatupgrader.Version.VERSION
+                        + " wrote this directory (migrate).\nmigrate --force replaces what it holds, except the entries "
+                        + "whose names start with a dot.\n");
+            }
+        }
+    }
+
+    /**
+     * Whether {@code dir} holds a result of migrate: it has the marker, or (written before there was one) the report of
+     * a migration, or it is the CATALINA_HOME that the report in {@code outRoot} names.
+     */
+    private boolean previousResult(Path dir) throws IOException {
+        if (Files.isRegularFile(dir.resolve(MARKER))) {
+            return true;
+        }
+        for (Path report : List.of(dir.resolve("upgrade-report/migration-report.json"),
+                outRoot.resolve("upgrade-report/migration-report.json"))) {
+            if (Files.isRegularFile(report)) {
+                String json = FileUtil.read(report);
+                if (json.contains("\"command\": \"migrate\"") && json.contains("\"dryRun\": false")
+                        && (report.startsWith(dir) || json.contains("\"New CATALINA_HOME\": \""
+                                + dir.toString().replace("\\", "\\\\") + "\""))) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private void checkOutputDirectory(Path output) throws IOException {
@@ -345,16 +386,28 @@ public final class InstallUpgrader {
     }
 
     /**
-     * An output must not overlap what the migration reads, must be empty unless --force is given, and must not contain
-     * links into the inputs (--force reuses an output as it is).
+     * An output must not overlap what the migration reads, must be empty unless --force replaces a previous result
+     * there, and must not contain links into the inputs.
      */
     private void checkOutputLocation(Path output, boolean empty) throws IOException {
         List<Path> inputs = inputs();
         for (Path in : inputs) {
             FileUtil.requireSeparatePaths(in, output);
         }
-        if (empty && !o.force && Files.isDirectory(output) && !FileUtil.list(output).isEmpty()) {
-            throw new IOException("Output directory " + output + " is not empty (use --force to overwrite)");
+        if (empty) {
+            if (Files.isDirectory(output) && FileUtil.list(output).stream()
+                    .anyMatch(p -> !FileUtil.fileName(p).startsWith("."))) {
+                if (!o.force) {
+                    throw new IOException("Output directory " + output + " is not empty (use --force to replace a "
+                            + "previous result of migrate)");
+                }
+                if (!previousResult(output)) {
+                    throw new IOException("Output directory " + output + " is not empty and holds no previous result "
+                            + "of migrate (" + MARKER + "); empty it or choose another directory");
+                }
+                replaced.add(output);
+            }
+            owned.add(output);
         }
         FileUtil.requireNoLinksInto(output, inputs);
     }

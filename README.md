@@ -131,18 +131,23 @@ uses `HTTPS_PROXY`/`NO_PROXY`, or Java's own settings (`java -Dhttps.proxyHost=â
 those are given.
 
 Applications are converted ahead of time by default; `--apps legacy` deploys them through `webapps-javaee` instead,
-`--apps copy` copies them unchanged, `--apps skip` leaves them out. In `webapps-javaee` Tomcat converts only the
-namespace, so the tool still migrates the descriptors inside the applications, and adds the Apache migration tool to
-`lib/` when the target lacks it. Applications that a Tomcat 10 or 11 installation deploys from its legacy app base stay
-there, carried over the same way, unless `--apps` is given: `--apps convert` converts them ahead of time into the app
-base, `--apps skip` leaves them out. As Tomcat does, an original in the legacy app base is used when it is newer than
-the application of the same name in the app base (Tomcat's conversion of it, which is then not migrated); an older one
-is not migrated, because Tomcat deploys the newer application.
+`--apps copy` copies them unchanged, `--apps skip` leaves them out and renames their context descriptors to
+`*.xml.disabled`, so that the new instance deploys none of them. An application needs conversion when its classes, JSPs
+or configuration files (XML, TLD, properties) refer to the javax packages that the profile converts. In
+`webapps-javaee` Tomcat converts only the namespace, so the tool still migrates the descriptors inside the
+applications, and adds the Apache migration tool to `lib/` when the target lacks it. Applications that a Tomcat 10 or
+11 installation deploys from its legacy app base stay there, carried over the same way, unless `--apps` is given:
+`--apps convert` puts every one of them into the app base ahead of time, converted by the same tool that Tomcat would
+use, and `--apps skip` leaves them out. As Tomcat does, an original in the legacy app base is used when it is newer
+than the application of the same name in the app base (Tomcat's conversion of it, which is then not migrated); an
+older one is not migrated, because Tomcat deploys the newer application.
 
 An `appBase` or `legacyAppBase` outside CATALINA_BASE (absolute, or reaching out with `..`) is not written to: the
 applications go to `appbase-<engine>-<host>` or `webapps-javaee-<engine>-<host>` in the new CATALINA_BASE (with a number
 added when two Hosts would get the same name, as `public`/`eu-shop.example.com` and `public-eu`/`shop.example.com`
-would), and the Host points there. Hosts that would share the default `webapps-javaee` get one each, so that no Host
+would), and the Host points there. The same goes for an `xmlBase` there: the context descriptors are copied to
+`conf/xmlbase-<engine>-<host>` and migrated, edited or disabled only there. Descriptors in an `xmlBase` inside
+CATALINA_BASE but outside `conf/` are carried over to the same place. Hosts that would share the default `webapps-javaee` get one each, so that no Host
 deploys the applications of another; next to a Host that configured that directory itself, the others get theirs even
 when they have nothing to put there. Copies of external applications go to `external-apps/`, below a directory of their
 Host when another one has the same name. Two applications that would still deploy as one (`shop.war` and `shop/` in the
@@ -257,7 +262,7 @@ Exit codes: `0` done, `2` done with open errors, `1` failure, `64` usage error.
 | `--source DIR` | installation (CATALINA_HOME, or a CATALINA_BASE / conf directory) |
 | `--source-base DIR` | CATALINA_BASE when separate |
 | `--target VERSION` | `11.0`, `10.1`, `9.0`, an exact version or `patch` |
-| `--output DIR` | where the migrated installation (or project) is written; must be empty (`--force`) |
+| `--output DIR` | where the migrated installation (or project) is written; must be empty (`--force`: see below) |
 | `--dry-run` | preview migration changes and write a report |
 | `--target-home DIR` / `--target-dist FILE` | target distribution to use instead of downloading |
 | `--java-home JDK` | Java the new instance runs on (checks JVM options, used by `--verify`) |
@@ -282,9 +287,12 @@ Exit codes: `0` done, `2` done with open errors, `1` failure, `64` usage error.
 | `--dockerfile FILE`, `--context DIR`, `--k8s FILE\|DIR`, `--docker-java N` | containers |
 
 Choose separate input and output paths. For directory copies, use a sibling directory or another location
-outside the input tree. This also applies with `--force`: an output it reuses must not contain a symbolic link that
-leads into an input, nor a hard link to an input file. A file or directory that the tool cannot read makes the
-command fail rather than leaving it out of a copy.
+outside the input tree. For `migrate`, `--force` replaces a previous result: a directory that migrate wrote (it marks
+it with a `.tomcat-upgrader` file) is emptied first, except for entries whose names start with a dot such as `.git`, so
+that nothing of the earlier run stays behind; any other non-empty directory is refused. For the other commands,
+`--force` writes into a non-empty output. An output that is reused must not contain a symbolic link that leads into an
+input, nor a hard link to an input file. A file or directory that the tool cannot read makes the command fail rather
+than leaving it out of a copy.
 
 ## Testing
 

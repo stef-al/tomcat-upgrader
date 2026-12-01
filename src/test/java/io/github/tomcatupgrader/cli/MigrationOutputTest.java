@@ -14,6 +14,7 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.stream.Collectors;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
@@ -706,6 +707,183 @@ class MigrationOutputTest {
         assertTrue(report.contains("uses the OTDS client classes"), report);
         assertTrue(Files.readString(output.resolve("webapps/portal/index.jsp")).contains("jakarta.servlet"),
                 "your own application is converted like the others");
+    }
+
+    @Test
+    void forceReplacesAPreviousResultInsteadOfWritingOverIt() throws IOException {
+        Path home = write("tomcat9/conf/server.xml", SERVER_XML).getParent().getParent();
+        write("tomcat9/bin/catalina.sh", "");
+        javaxApp("tomcat9/webapps/cws");
+        Path target = fakeTomcat("tomcat11", "11.0.29");
+        Path output = temp.resolve("migrated");
+        String[] first = {"--source", home.toString(), "--source-version", "9.0.85", "--target-home",
+            target.toString(), "--output", output.toString()};
+        assertEquals(0, run(with("migrate", first)));
+        assertTrue(Files.isDirectory(output.resolve("webapps/cws")));
+        assertTrue(Files.isRegularFile(output.resolve(".tomcat-upgrader")));
+        write("migrated/.git/HEAD", "ref: refs/heads/main\n");
+        write("migrated/lib/stale.jar", "from an earlier run");
+
+        assertEquals(1, run(with("migrate", first)), "not empty without --force");
+        String[] skip = {"--source", home.toString(), "--source-version", "9.0.85", "--target-home",
+            target.toString(), "--vendor-apps", "skip", "--output", output.toString(), "--force"};
+        int planned = run(with("analyze", skip));
+        List<String> plan = findings();
+        assertEquals(planned, run(with("migrate", skip)));
+        assertEquals(plan, findings());
+        assertFalse(Files.exists(output.resolve("webapps/cws")), "the skipped application is gone");
+        assertFalse(Files.exists(output.resolve("lib/stale.jar")));
+        assertTrue(Files.isRegularFile(output.resolve(".git/HEAD")), "entries starting with a dot stay");
+        assertTrue(Files.isRegularFile(output.resolve(".tomcat-upgrader")));
+        assertTrue(Files.isRegularFile(output.resolve("conf/server.xml")));
+
+        Path other = temp.resolve("other");
+        write("other/notes.txt", "mine");
+        assertEquals(1, run("migrate", "--source", home.toString(), "--source-version", "9.0.85", "--target-home",
+                target.toString(), "--output", other.toString(), "--force"));
+        assertEquals("mine", Files.readString(other.resolve("notes.txt")), "not a previous result: left alone");
+        assertEquals(List.of(other.resolve("notes.txt")), Files.list(other).collect(Collectors.toList()));
+
+        Path versioned = Files.createDirectories(temp.resolve("versioned/.git"));
+        assertEquals(0, run("migrate", "--source", home.toString(), "--source-version", "9.0.85", "--target-home",
+                target.toString(), "--output", versioned.getParent().toString()));
+        assertTrue(Files.isDirectory(versioned), "a directory with only dot entries counts as empty");
+    }
+
+    @Test
+    void anXmlBaseOutsideTheBaseIsCopiedBeforeItsDescriptorsChange() throws IOException {
+        Path descriptors = temp.resolve("shared-descriptors");
+        Path otds = write("opentext/otds/otdsws/index.jsp", JAVAX_JSP).getParent();
+        String original = "<Context docBase=\"" + otds + "\"/>";
+        write("shared-descriptors/otdsws.xml", original);
+        Path home = write("tomcat9/conf/server.xml", "<Server><Service name=\"Catalina\"><Engine name=\"Catalina\" "
+                + "defaultHost=\"localhost\"><Host name=\"localhost\" appBase=\"webapps\" xmlBase=\"" + descriptors
+                + "\"/></Engine></Service></Server>").getParent().getParent();
+        write("tomcat9/bin/catalina.sh", "");
+        Path target = fakeTomcat("tomcat11", "11.0.29");
+        List<String> before = snapshot(descriptors);
+        for (String mode : new String[] {"auto", "skip"}) {
+            Path output = temp.resolve("migrated-" + mode);
+            String[] options = {"--source", home.toString(), "--source-version", "9.0.85", "--target-home",
+                target.toString(), "--vendor-apps", mode, "--output", output.toString()};
+            int planned = run(with("analyze", options));
+            List<String> plan = findings();
+            assertEquals(planned, run(with("migrate", options)), mode);
+            assertEquals(plan, findings(), mode);
+            assertEquals(before, snapshot(descriptors), "the old descriptors are not touched");
+            String serverXml = Files.readString(output.resolve("conf/server.xml"));
+            assertTrue(serverXml.contains("xmlBase=\"conf/xmlbase-Catalina-localhost\""), serverXml);
+            Path copy = output.resolve("conf/xmlbase-Catalina-localhost/otdsws.xml");
+            if (mode.equals("auto")) {
+                assertTrue(Files.readString(copy).contains(output.resolve("external-apps/otdsws").toString()),
+                        "the copy points to the converted application");
+            } else {
+                assertFalse(Files.exists(copy), "nothing deploys the old application");
+                assertTrue(Files.isRegularFile(copy.resolveSibling("otdsws.xml.disabled")));
+            }
+        }
+    }
+
+    @Test
+    void aRelativeXmlBaseOutsideConfIsCarriedOver() throws IOException {
+        Path ext = write("ext/shop/index.jsp", JAVAX_JSP).getParent();
+        Path home = write("tomcat9/conf/server.xml", "<Server><Service name=\"Catalina\"><Engine name=\"Catalina\" "
+                + "defaultHost=\"localhost\"><Host name=\"localhost\" appBase=\"webapps\" xmlBase=\"descriptors\"/>"
+                + "</Engine></Service></Server>").getParent().getParent();
+        write("tomcat9/bin/catalina.sh", "");
+        write("tomcat9/descriptors/shop.xml", "<Context docBase=\"" + ext + "\"/>");
+        Path output = temp.resolve("migrated");
+        String[] options = {"--source", home.toString(), "--source-version", "9.0.85", "--target-home",
+            fakeTomcat("tomcat11", "11.0.29").toString(), "--output", output.toString()};
+        int planned = run(with("analyze", options));
+        List<String> plan = findings();
+        assertEquals(planned, run(with("migrate", options)));
+        assertEquals(plan, findings());
+        assertTrue(Files.readString(output.resolve("conf/server.xml")).contains("xmlBase=\"descriptors\""));
+        assertTrue(Files.readString(output.resolve("descriptors/shop.xml"))
+                .contains(output.resolve("external-apps/shop").toString()));
+    }
+
+    @Test
+    void appsSkipLeavesNoDescriptorActive() throws IOException {
+        Path otds = write("opentext/otds/otdsws/index.jsp", JAVAX_JSP).getParent();
+        Path home = write("tomcat9/conf/server.xml", SERVER_XML).getParent().getParent();
+        write("tomcat9/bin/catalina.sh", "");
+        write("tomcat9/conf/Catalina/localhost/otdsws.xml", "<Context docBase=\"" + otds + "\"/>");
+        javaxApp("tomcat9/webapps/shop");
+        write("tomcat9/conf/Catalina/localhost/shop.xml", "<Context reloadable=\"true\"/>");
+        Path output = temp.resolve("migrated");
+        String[] options = {"--source", home.toString(), "--source-version", "9.0.85", "--target-home",
+            fakeTomcat("tomcat11", "11.0.29").toString(), "--no-vendor-checks", "--apps", "skip", "--output",
+            output.toString()};
+        int planned = run(with("analyze", options));
+        List<String> plan = findings();
+        assertEquals(planned, run(with("migrate", options)));
+        assertEquals(plan, findings());
+        for (String name : new String[] {"otdsws", "shop"}) {
+            assertFalse(Files.exists(output.resolve("conf/Catalina/localhost/" + name + ".xml")), name);
+            assertTrue(Files.isRegularFile(output.resolve("conf/Catalina/localhost/" + name + ".xml.disabled")));
+        }
+        assertFalse(Files.exists(output.resolve("webapps/shop")));
+        assertFalse(Files.exists(output.resolve("external-apps")));
+
+        // staged in the legacy app base of a Tomcat 10.1
+        Path home101 = write("tomcat101/bin/catalina.sh", "").getParent().getParent();
+        Path base = write("base/conf/server.xml", SERVER_XML).getParent().getParent();
+        javaxApp("base/webapps-javaee/staged");
+        write("base/conf/Catalina/localhost/staged.xml", "<Context reloadable=\"true\"/>");
+        Path out101 = temp.resolve("migrated101");
+        String[] staged = {"--source", home101.toString(), "--source-base", base.toString(), "--source-version",
+            "10.1.20", "--target-home", temp.resolve("tomcat11").toString(), "--apps", "skip", "--output",
+            out101.toString()};
+        planned = run(with("analyze", staged));
+        plan = findings();
+        assertEquals(planned, run(with("migrate", staged)));
+        assertEquals(plan, findings());
+        assertFalse(Files.exists(out101.resolve("webapps-javaee/staged")));
+        assertFalse(Files.exists(out101.resolve("conf/Catalina/localhost/staged.xml")));
+        assertTrue(Files.isRegularFile(out101.resolve("conf/Catalina/localhost/staged.xml.disabled")));
+    }
+
+    @Test
+    void javaxReferencesOnlyInConfigurationAreConverted() throws IOException {
+        // in the app base of a Tomcat 9
+        Path home9 = write("tomcat9/conf/server.xml", SERVER_XML).getParent().getParent();
+        write("tomcat9/bin/catalina.sh", "");
+        write("tomcat9/webapps/shop/WEB-INF/classes/app.properties", "filter=javax.servlet.Filter\n");
+        Path target = fakeTomcat("tomcat11", "11.0.29");
+        Path out9 = temp.resolve("from9");
+        assertEquals(0, run("migrate", "--source", home9.toString(), "--source-version", "9.0.85", "--target-home",
+                target.toString(), "--output", out9.toString()));
+        assertEquals("filter=jakarta.servlet.Filter\n",
+                Files.readString(out9.resolve("webapps/shop/WEB-INF/classes/app.properties")));
+        // staged in the legacy app base of a Tomcat 10.1, with explicit conversion
+        Path home = write("tomcat101/bin/catalina.sh", "").getParent().getParent();
+        Path base = write("base/conf/server.xml", SERVER_XML).getParent().getParent();
+        write("base/webapps-javaee/shop/WEB-INF/classes/app.properties", "filter=javax.servlet.Filter\n");
+        write("base/webapps-javaee/cws/WEB-INF/classes/app.properties", "filter=javax.servlet.Filter\n");
+        write("base/webapps-javaee/plain/index.html", "nothing to convert");
+        for (String option : new String[] {"--apps", "--vendor-apps"}) {
+            Path output = temp.resolve("from101" + option);
+            String[] options = {"--source", home.toString(), "--source-base", base.toString(), "--source-version",
+                "10.1.20", "--target-home", target.toString(), option, "convert", "--output", output.toString()};
+            int planned = run(with("analyze", options));
+            List<String> plan = findings();
+            assertEquals(planned, run(with("migrate", options)), option);
+            assertEquals(plan, findings(), option);
+            assertEquals("filter=jakarta.servlet.Filter\n",
+                    Files.readString(output.resolve("webapps/cws/WEB-INF/classes/app.properties")), option);
+            assertFalse(Files.exists(output.resolve("webapps-javaee/cws")), option);
+            if (option.equals("--apps")) {
+                assertEquals("filter=jakarta.servlet.Filter\n",
+                        Files.readString(output.resolve("webapps/shop/WEB-INF/classes/app.properties")));
+                assertTrue(Files.isRegularFile(output.resolve("webapps/plain/index.html")), "placed as well");
+                assertFalse(Files.exists(output.resolve("webapps-javaee")), "nothing left for Tomcat to convert");
+            } else {
+                // --vendor-apps applies to OpenText applications only: these stay staged
+                assertTrue(Files.isDirectory(output.resolve("webapps-javaee/shop")));
+            }
+        }
     }
 
     @Test

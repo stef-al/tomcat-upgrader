@@ -221,6 +221,31 @@ public final class ConfMigrator {
         }
     }
 
+    /**
+     * Migrates the context descriptors in {@code srcDir}, the xmlBase of a Host outside conf/&lt;engine&gt;/&lt;host&gt;,
+     * into {@code outDir} of the new installation, the way the descriptors in conf/ are migrated. Other files there
+     * are copied; Tomcat reads only the files of the directory itself.
+     *
+     * @param label how the findings name {@code srcDir}
+     */
+    public void migrateDescriptors(Path srcDir, Path outDir, String label) throws IOException {
+        for (Path p : FileUtil.list(srcDir)) {
+            if (!Files.isRegularFile(p)) {
+                continue;
+            }
+            String fn = FileUtil.fileName(p);
+            Path dest = outDir.resolve(fn);
+            if (fn.endsWith(".xml") && isContextDescriptor(p)) {
+                FileUtil.Text pt = FileUtil.readText(p);
+                String migrated = new ServerXmlMigrator(ctx).migrate(pt.content, label + "/" + fn,
+                        ServerXmlMigrator.Kind.CONTEXT);
+                write(dest, pt, mapDocBase(migrated, label + "/" + fn));
+            } else if (!ctx.options.dryRun) {
+                FileUtil.copyFile(p, dest);
+            }
+        }
+    }
+
     private static boolean isContextDescriptor(Path p) {
         try {
             String t = FileUtil.read(p);

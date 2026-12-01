@@ -326,6 +326,18 @@ public final class FileUtil {
         }
     }
 
+    /**
+     * Removes what {@code dir} holds, except the entries whose names start with a dot (such as .git). Links are
+     * removed, never followed.
+     */
+    public static void clearDirectory(Path dir) throws IOException {
+        for (Path p : list(dir)) {
+            if (!fileName(p).startsWith(".")) {
+                deleteTree(p);
+            }
+        }
+    }
+
     public static List<Path> list(Path dir) throws IOException {
         if (!Files.isDirectory(dir)) {
             return new ArrayList<>();
