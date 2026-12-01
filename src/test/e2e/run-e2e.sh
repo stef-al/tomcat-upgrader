@@ -550,17 +550,37 @@ if want opentext; then
     check "--apps skip: no application copied" absent "$O-appskip/webapps/cws"
     check "--apps skip: OTDS descriptor not active" absent "$O-appskip/conf/Catalina/localhost/otdsws.xml"
     check "--apps skip: OTDS descriptor disabled" exists "$O-appskip/conf/Catalina/localhost/otdsws.xml.disabled"
-    # --force replaces a previous result: nothing of the default run survives a rerun that skips the applications
-    cp -a "$O" "$O-again"
-    tcu migrate --source "$S" --output "$O-again" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" \
-        --vendor-apps skip
+    # --force replaces the previous result in the output, and only when the new one is complete
+    PREVIOUS=$(tree_sum "$O")
+    mkdir -p "$OUT/broken"
+    printf 'not an archive' > "$OUT/broken/apache-tomcat-11.0.29.tar.gz"
+    tcu migrate --source "$S" --output "$O" --target-dist "$OUT/broken/apache-tomcat-11.0.29.tar.gz" \
+        --java-home "$TARGET_JAVA" --vendor-apps skip --force
+    check "--force with a broken archive fails" rc_is 1
+    check "--force with a broken archive leaves the working result as it was" test "$(tree_sum "$O")" = "$PREVIOUS"
+    tcu migrate --source "$S" --output "$O" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" --vendor-apps skip
     check "rerun without --force refused" rc_is 1
-    tcu migrate --source "$S" --output "$O-again" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" \
+    tcu migrate --source "$S" --output "$O" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" \
         --vendor-apps skip --force
     check "--force: rerun succeeded" rc_is 0
-    check "--force: CWS of the earlier run is gone" absent "$O-again/webapps/cws"
-    check "--force: OTDS descriptor disabled" exists "$O-again/conf/Catalina/localhost/otdsws.xml.disabled"
-    check "--force: OTDS copy of the earlier run is gone" absent "$O-again/external-apps/otdsws"
+    check "--force: CWS of the earlier run is gone" absent "$O/webapps/cws"
+    check "--force: OTDS descriptor disabled" exists "$O/conf/Catalina/localhost/otdsws.xml.disabled"
+    check "--force: OTDS copy of the earlier run is gone" absent "$O/external-apps/otdsws"
+    check "--force: nothing set aside is left" absent "$O/.tomcat-upgrader-previous"
+    cp -a "$O" "$O-copy"
+    COPY=$(tree_sum "$O-copy")
+    tcu migrate --source "$S" --output "$O-copy" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" --force
+    check "--force refuses a copy of an output (not created there)" rc_is 1
+    check "--force leaves the copy alone" test "$(tree_sum "$O-copy")" = "$COPY"
+    mkdir -p "$OUT/$CURRENT-unowned"
+    printf 'mine' > "$OUT/$CURRENT-unowned/notes.txt"
+    tcu migrate --dry-run --source "$S" --output "$OUT/$CURRENT-unowned" --target-home "$TC11_HOME" \
+        --java-home "$TARGET_JAVA" --force
+    check "dry run refuses an output that migrate did not create" rc_is 1
+    tcu migrate --source "$S" --output "$OUT/$CURRENT-unowned" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" \
+        --force
+    check "migration refuses it too" rc_is 1
+    check "the output that migrate did not create is untouched" test "$(ls -A "$OUT/$CURRENT-unowned")" = notes.txt
     # an xmlBase outside CATALINA_BASE: the descriptors are copied before they change, the old ones stay as they are
     X="$OUT/$CURRENT-xmlbase-src"
     D="$OUT/$CURRENT-descriptors"

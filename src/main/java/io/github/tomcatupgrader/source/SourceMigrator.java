@@ -44,6 +44,15 @@ public final class SourceMigrator {
             throw new IllegalArgumentException("--dry-run previews the built-in engine. Run builds and OpenRewrite "
                     + "on a migrated copy with --output.");
         }
+        if (!o.inPlace && o.output != null) {
+            // read-only checks, in a dry run too, so that it fails where the migration would
+            Path out = o.output.toAbsolutePath().normalize();
+            FileUtil.requireSeparatePaths(project, out);
+            if (Files.exists(out) && !FileUtil.list(out).isEmpty() && !o.force) {
+                throw new IOException("Output " + out + " is not empty (use --force)");
+            }
+            FileUtil.requireNoLinksInto(out, List.of(project));
+        }
         Path work;
         if (o.inPlace || o.dryRun) {
             work = project;
@@ -52,11 +61,6 @@ public final class SourceMigrator {
                 throw new IllegalArgumentException("--output (a copy is migrated) or --in-place is required");
             }
             work = o.output.toAbsolutePath().normalize();
-            FileUtil.requireSeparatePaths(project, work);
-            if (Files.exists(work) && !FileUtil.list(work).isEmpty() && !o.force) {
-                throw new IOException("Output " + work + " is not empty (use --force)");
-            }
-            FileUtil.requireNoLinksInto(work, List.of(project));
             // build output and tool caches stay behind; every directory and file is checked before it is written
             FileUtil.copyTree(project, work, dir -> COPY_SKIP.contains(FileUtil.fileName(dir)));
         }

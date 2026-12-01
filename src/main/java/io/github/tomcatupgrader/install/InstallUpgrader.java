@@ -50,11 +50,18 @@ public final class InstallUpgrader {
     private Path finalBase;
     private String newPackage;
     private final Map<String, String> pathMap = new LinkedHashMap<>();
-    /** Marks a directory that migrate wrote, so that --force may replace it. */
+    /**
+     * Marks an output directory that migrate created (or found empty) with the path of that very directory, so that
+     * --force may replace what it holds later, and nothing else.
+     */
     static final String MARKER = ".tomcat-upgrader";
-    /** The output directories this run creates, and those of them that hold a previous result to replace. */
+    /** Where --force keeps the previous result while the new one is built: put back if the run fails. */
+    static final String PREVIOUS = ".tomcat-upgrader-previous";
+    /** The output directories this run fills, and those of them that hold a previous result to replace. */
     private final List<Path> owned = new ArrayList<>();
     private final List<Path> replaced = new ArrayList<>();
+    /** The output directories whose previous result is in {@link #PREVIOUS} now. */
+    private final List<Path> setAside = new ArrayList<>();
 
     public InstallUpgrader(Options o, Report report) {
         this.o = o;
@@ -100,7 +107,7 @@ public final class InstallUpgrader {
         report.meta("Target version", ctx.targetVersion + " (" + ctx.targetVersion.eeLevel() + ", Servlet "
                 + ctx.targetVersion.servletSpec() + ")");
         report.meta("Output", o.dryRun ? "(analysis only, nothing written)" : replaced.isEmpty() ? outRoot
-                : outRoot + " (the previous result there was replaced)");
+                : outRoot + " (replaces the previous result there)");
         generalFindings();
 
         if (!o.dryRun) {
@@ -190,6 +197,9 @@ public final class InstallUpgrader {
                 throw new IllegalArgumentException("--target-home " + o.targetHome + " is not a Tomcat installation");
             }
         } else if (o.targetDist != null) {
+            if (!Files.isRegularFile(o.targetDist)) {
+                throw new IllegalArgumentException("--target-dist " + o.targetDist + " is not a file");
+            }
             Matcher m = Pattern.compile("(\\d+\\.\\d+\\.\\d+(?:-M\\d+)?)").matcher(o.targetDist.getFileName().toString());
             if (m.find()) {
                 tv = TomcatVersion.parse(m.group(1));
@@ -285,7 +295,9 @@ public final class InstallUpgrader {
         }
         outRoot = o.output != null ? o.output.toAbsolutePath().normalize()
                 : src.base.resolveSibling(src.base.getFileName() + "-migrated");
-        if (!o.dryRun) {
+        // the same read-only checks in a dry run, so that it fails where the migration would
+        boolean checkOutput = !o.dryRun || o.output != null;
+        if (checkOutput) {
             checkOutputDirectory(outRoot);
             if (o.externalAppsDir != null) {
                 checkOutputLocation(o.externalAppsDir);
@@ -323,7 +335,7 @@ public final class InstallUpgrader {
                     ctx.outBase = outRoot;
                     ctx.outHome = o.targetHome != null ? o.targetHome.toAbsolutePath().normalize()
                             : outRoot.resolveSibling(outRoot.getFileName() + "-home");
-                    if (!o.dryRun && o.targetHome == null) {
+                    if (checkOutput && o.targetHome == null) {
                         checkOutputDirectory(ctx.outHome);
                     }
                 } else {
@@ -341,40 +353,89 @@ public final class InstallUpgrader {
         report.meta("New CATALINA_HOME", finalHome);
         report.meta("New CATALINA_BASE", finalBase);
         if (!o.dryRun) {
-            // --force: a previous result is replaced, not written over, so that nothing of it stays behind
+            // --force: the previous result is set aside, not written over, so that nothing of it stays behind; it is
+            // removed when the new result is complete (commit) and put back if the run fails (rollback)
             for (Path p : replaced) {
-                Log.info("Replacing the previous result in %s", p);
-                FileUtil.clearDirectory(p);
+                setAside(p);
             }
             for (Path p : owned) {
                 Files.createDirectories(p);
                 FileUtil.write(p.resolve(MARKER), "tomcat-upgrader " + io.github.tomcatupgrader.Version.VERSION
-                        + " wrote this directory (migrate).\nmigrate --force replaces what it holds, except the entries "
-                        + "whose names start with a dot.\n");
+                        + " created this directory as the output of migrate. migrate --force replaces what it holds,\n"
+                        + "except the entries whose names start with a dot, as long as this file names the directory:\n"
+                        + "directory: " + p.toRealPath() + "\n");
             }
         }
     }
 
     /**
-     * Whether {@code dir} holds a result of migrate: it has the marker, or (written before there was one) the report of
-     * a migration, or it is the CATALINA_HOME that the report in {@code outRoot} names.
+     * Whether the marker in {@code dir} says that migrate created this very directory: a copy of an output, a
+     * directory that only holds reports or a CATALINA_HOME that a migration used is not one.
      */
-    private boolean previousResult(Path dir) throws IOException {
-        if (Files.isRegularFile(dir.resolve(MARKER))) {
-            return true;
+    static boolean createdByMigrate(Path dir) throws IOException {
+        Path marker = dir.resolve(MARKER);
+        if (!Files.isRegularFile(marker, java.nio.file.LinkOption.NOFOLLOW_LINKS) || Files.size(marker) > 65536) {
+            return false;
         }
-        for (Path report : List.of(dir.resolve("upgrade-report/migration-report.json"),
-                outRoot.resolve("upgrade-report/migration-report.json"))) {
-            if (Files.isRegularFile(report)) {
-                String json = FileUtil.read(report);
-                if (json.contains("\"command\": \"migrate\"") && json.contains("\"dryRun\": false")
-                        && (report.startsWith(dir) || json.contains("\"New CATALINA_HOME\": \""
-                                + dir.toString().replace("\\", "\\\\") + "\""))) {
-                    return true;
+        String expected = "directory: " + dir.toRealPath();
+        return FileUtil.read(marker).lines().anyMatch(expected::equals);
+    }
+
+    /** Moves the previous result in {@code dir} into {@link #PREVIOUS}: all of it, or nothing. */
+    private void setAside(Path dir) throws IOException {
+        Log.info("Setting the previous result in %s aside until the new one is complete", dir);
+        Path previous = Files.createDirectory(dir.resolve(PREVIOUS));
+        List<Path> moved = new ArrayList<>();
+        try {
+            for (Path p : FileUtil.list(dir)) {
+                if (!FileUtil.fileName(p).startsWith(".")) {
+                    moved.add(Files.move(p, previous.resolve(FileUtil.fileName(p)),
+                            java.nio.file.StandardCopyOption.ATOMIC_MOVE));
                 }
             }
+        } catch (IOException | RuntimeException e) {
+            for (Path p : moved) {
+                Files.move(p, dir.resolve(FileUtil.fileName(p)), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            }
+            Files.delete(previous);
+            throw new IOException("Could not set the previous result in " + dir + " aside: " + e.getMessage(), e);
         }
-        return false;
+        setAside.add(dir);
+    }
+
+    /** The run succeeded: removes the previous results that it replaced. */
+    public void commit() {
+        for (Path dir : setAside) {
+            try {
+                FileUtil.deleteTree(dir.resolve(PREVIOUS));
+            } catch (IOException | RuntimeException e) {
+                Log.warn("The previous result in %s could not be removed: %s", dir.resolve(PREVIOUS), e.getMessage());
+            }
+        }
+        setAside.clear();
+    }
+
+    /** The run failed: removes what it wrote where a previous result was, and puts that result back. */
+    public void rollback() {
+        for (Path dir : setAside) {
+            Path previous = dir.resolve(PREVIOUS);
+            try {
+                for (Path p : FileUtil.list(dir)) {
+                    if (!FileUtil.fileName(p).startsWith(".")) {
+                        FileUtil.deleteTree(p);
+                    }
+                }
+                for (Path p : FileUtil.list(previous)) {
+                    Files.move(p, dir.resolve(FileUtil.fileName(p)), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                }
+                Files.delete(previous);
+                Log.info("The previous result in %s is back in place", dir);
+            } catch (IOException | RuntimeException e) {
+                Log.error("The previous result of %s could not be put back (%s): it is in %s", dir, e.getMessage(),
+                        previous);
+            }
+        }
+        setAside.clear();
     }
 
     private void checkOutputDirectory(Path output) throws IOException {
@@ -401,11 +462,16 @@ public final class InstallUpgrader {
                     throw new IOException("Output directory " + output + " is not empty (use --force to replace a "
                             + "previous result of migrate)");
                 }
-                if (!previousResult(output)) {
-                    throw new IOException("Output directory " + output + " is not empty and holds no previous result "
-                            + "of migrate (" + MARKER + "); empty it or choose another directory");
+                if (!createdByMigrate(output)) {
+                    throw new IOException("Output directory " + output + " is not empty, and nothing shows that "
+                            + "migrate created it (" + MARKER + " naming this directory): empty it or choose another "
+                            + "directory");
                 }
                 replaced.add(output);
+            }
+            if (Files.exists(output.resolve(PREVIOUS), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                throw new IOException(output.resolve(PREVIOUS) + " holds a result that an interrupted migration was "
+                        + "replacing: move what it holds back into " + output + ", or remove it, and run again");
             }
             owned.add(output);
         }

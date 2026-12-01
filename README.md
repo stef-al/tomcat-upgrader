@@ -287,12 +287,15 @@ Exit codes: `0` done, `2` done with open errors, `1` failure, `64` usage error.
 | `--dockerfile FILE`, `--context DIR`, `--k8s FILE\|DIR`, `--docker-java N` | containers |
 
 Choose separate input and output paths. For directory copies, use a sibling directory or another location
-outside the input tree. For `migrate`, `--force` replaces a previous result: a directory that migrate wrote (it marks
-it with a `.tomcat-upgrader` file) is emptied first, except for entries whose names start with a dot such as `.git`, so
-that nothing of the earlier run stays behind; any other non-empty directory is refused. For the other commands,
-`--force` writes into a non-empty output. An output that is reused must not contain a symbolic link that leads into an
-input, nor a hard link to an input file. A file or directory that the tool cannot read makes the command fail rather
-than leaving it out of a copy.
+outside the input tree. For `migrate`, `--force` replaces a previous result, and only one: when migrate creates an
+output directory (or finds it empty), it writes a `.tomcat-upgrader` file there that names that very directory, and
+`--force` accepts no other evidence. A copy of an output, a directory that holds reports, a CATALINA_HOME that a
+migration used or any other non-empty directory is refused. The previous result is set aside in
+`.tomcat-upgrader-previous` while the new one is built, removed when the new one is complete, and put back if the run
+fails. Entries whose names start with a dot, such as `.git`, stay where they are. A dry run applies the same checks to
+the output, so it fails where the migration would. For the other commands, `--force` writes into a non-empty output.
+An output that is reused must not contain a symbolic link that leads into an input, nor a hard link to an input file.
+A file or directory that the tool cannot read makes the command fail rather than leaving it out of a copy.
 
 ## Testing
 

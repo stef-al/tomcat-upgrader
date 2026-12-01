@@ -125,9 +125,20 @@ public final class Main {
         }
         Report report = new Report(o.command, o.dryRun);
         InstallUpgrader up = new InstallUpgrader(o, report);
-        up.run();
-        Path dir = reportDir(o);
-        return finish(o, report, dir);
+        boolean complete = false;
+        try {
+            up.run();
+            int result = finish(o, report, reportDir(o));
+            complete = true;
+            return result;
+        } finally {
+            // a previous result that --force replaces goes only when the new one is complete, report included
+            if (complete) {
+                up.commit();
+            } else {
+                up.rollback();
+            }
+        }
     }
 
     private static Path reportDir(Options o) {
@@ -266,7 +277,8 @@ public final class Main {
         Report report = new Report("container", o.dryRun);
         MigrationContext ctx = standaloneContext(o, report, "11.0");
         ContainerMigrator cm = new ContainerMigrator(ctx);
-        if (!o.dryRun) {
+        if (o.output != null) {
+            // read-only checks, in a dry run too, so that it fails where the migration would
             for (Path input : o.kubernetesPaths) {
                 FileUtil.requireSeparatePaths(input, o.output.resolve("k8s"));
                 if (o.dockerfile != null) {

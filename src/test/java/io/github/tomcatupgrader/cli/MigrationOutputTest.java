@@ -20,6 +20,8 @@ import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
+import io.github.tomcatupgrader.util.FileUtil;
+
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
@@ -736,6 +738,7 @@ class MigrationOutputTest {
         assertTrue(Files.isRegularFile(output.resolve(".git/HEAD")), "entries starting with a dot stay");
         assertTrue(Files.isRegularFile(output.resolve(".tomcat-upgrader")));
         assertTrue(Files.isRegularFile(output.resolve("conf/server.xml")));
+        assertFalse(Files.exists(output.resolve(".tomcat-upgrader-previous")), "removed once the new one is complete");
 
         Path other = temp.resolve("other");
         write("other/notes.txt", "mine");
@@ -748,6 +751,110 @@ class MigrationOutputTest {
         assertEquals(0, run("migrate", "--source", home.toString(), "--source-version", "9.0.85", "--target-home",
                 target.toString(), "--output", versioned.getParent().toString()));
         assertTrue(Files.isDirectory(versioned), "a directory with only dot entries counts as empty");
+
+        // the marker names the directory migrate created: a copy of that output is not one
+        Path copy = temp.resolve("copy");
+        FileUtil.copyTree(output, copy);
+        List<String> copied = snapshot(copy);
+        assertEquals(1, run("migrate", "--source", home.toString(), "--source-version", "9.0.85", "--target-home",
+                target.toString(), "--output", copy.toString(), "--force"));
+        assertEquals(copied, snapshot(copy));
+    }
+
+    @Test
+    void forceTakesNothingThatMigrateDidNotCreate() throws IOException {
+        Path home = write("tomcat9/conf/server.xml", SERVER_XML).getParent().getParent();
+        write("tomcat9/bin/catalina.sh", "");
+        Path target = fakeTomcat("tomcat11", "11.0.29");
+        // a directory that only holds the report of a real migration
+        Path reports = temp.resolve("reports");
+        assertEquals(0, Main.run(new String[] {"migrate", "--source", home.toString(), "--source-version", "9.0.85",
+            "--target-home", target.toString(), "--output", temp.resolve("first").toString(), "--offline",
+            "--no-jvm-probe", "--quiet", "--report-dir", reports.resolve("upgrade-report").toString()}));
+        List<String> before = snapshot(reports);
+        for (String command : new String[] {"analyze", "migrate"}) {
+            assertEquals(1, run(command, "--source", home.toString(), "--source-version", "9.0.85", "--target-home",
+                    target.toString(), "--output", reports.toString(), "--force"), command);
+            assertEquals(before, snapshot(reports), command);
+        }
+
+        // a shared CATALINA_HOME that an earlier migration used, where the next one would put its own
+        Path splitHome = write("tomcat101/bin/catalina.sh", "").getParent().getParent();
+        Path base = write("base/conf/server.xml", SERVER_XML).getParent().getParent();
+        Path output = temp.resolve("migrated");
+        Path shared = output.resolveSibling("migrated-home");
+        FileUtil.copyTree(target, shared);
+        // with its report in the output, where it names the shared home as the new CATALINA_HOME
+        assertEquals(0, Main.run(new String[] {"migrate", "--source", splitHome.toString(), "--source-base",
+            base.toString(), "--source-version", "10.1.20", "--target-home", shared.toString(), "--output",
+            output.toString(), "--offline", "--no-jvm-probe", "--quiet"}));
+        assertTrue(Files.readString(output.resolve("upgrade-report/migration-report.json")).contains(shared.toString()));
+        Path dist = temp.resolve("apache-tomcat-11.0.29.zip");
+        try (OutputStream os = Files.newOutputStream(dist); ZipOutputStream z = new ZipOutputStream(os)) {
+            z.putNextEntry(new ZipEntry("apache-tomcat-11.0.29/lib/catalina.jar"));
+            z.write(Files.readAllBytes(target.resolve("lib/catalina.jar")));
+            z.closeEntry();
+        }
+        List<String> sharedBefore = snapshot(shared);
+        List<String> outputBefore = snapshot(output);
+        for (String command : new String[] {"analyze", "migrate"}) {
+            assertEquals(1, run(command, "--source", splitHome.toString(), "--source-base", base.toString(),
+                    "--source-version", "10.1.20", "--target-dist", dist.toString(), "--output", output.toString(),
+                    "--force"), command);
+            assertEquals(sharedBefore, snapshot(shared), command);
+            assertEquals(outputBefore, snapshot(output), command);
+        }
+    }
+
+    @Test
+    void aFailedReplacementLeavesThePreviousResultInPlace() throws IOException {
+        Path home = write("tomcat9/conf/server.xml", SERVER_XML).getParent().getParent();
+        write("tomcat9/bin/catalina.sh", "");
+        javaxApp("tomcat9/webapps/cws");
+        Path output = temp.resolve("migrated");
+        assertEquals(0, run("migrate", "--source", home.toString(), "--source-version", "9.0.85", "--target-home",
+                fakeTomcat("tomcat11", "11.0.29").toString(), "--output", output.toString()));
+        write("migrated/.git/HEAD", "ref: refs/heads/main\n");
+        List<String> before = snapshot(output);
+
+        Path broken = write("apache-tomcat-11.0.29.tar.gz", "not an archive");
+        assertEquals(1, run("migrate", "--source", home.toString(), "--source-version", "9.0.85", "--target-dist",
+                broken.toString(), "--output", output.toString(), "--force"));
+        assertEquals(before, snapshot(output), "the working result is back, unchanged");
+        assertFalse(Files.exists(output.resolve(".tomcat-upgrader-previous")));
+
+        assertEquals(64, run("migrate", "--source", home.toString(), "--source-version", "9.0.85", "--target-dist",
+                temp.resolve("missing-11.0.29.tar.gz").toString(), "--output", output.toString(), "--force"));
+        assertEquals(before, snapshot(output));
+
+        // what an interrupted replacement set aside is neither overwritten nor left behind unnoticed
+        Path interrupted = Files.createDirectories(temp.resolve("interrupted/.tomcat-upgrader-previous/webapps/cws"));
+        assertEquals(1, run("migrate", "--source", home.toString(), "--source-version", "9.0.85", "--target-home",
+                temp.resolve("tomcat11").toString(), "--output", temp.resolve("interrupted").toString()));
+        assertTrue(Files.isDirectory(interrupted));
+        assertFalse(Files.exists(temp.resolve("interrupted/conf")));
+    }
+
+    @Test
+    void dryRunsCheckTheOutputLikeTheCommands() throws IOException {
+        Path home = write("tomcat9/conf/server.xml", SERVER_XML).getParent().getParent();
+        write("tomcat9/bin/catalina.sh", "");
+        Path target = fakeTomcat("tomcat11", "11.0.29");
+        Path unowned = temp.resolve("unowned");
+        write("unowned/notes.txt", "mine");
+        for (String force : new String[] {"--quiet", "--force"}) {
+            String[] options = {"--source", home.toString(), "--source-version", "9.0.85", "--target-home",
+                target.toString(), "--output", unowned.toString(), force};
+            assertEquals(1, run(with("migrate", options)), force);
+            assertEquals(1, run(with("migrate", with("--dry-run", options))), force);
+            assertEquals(1, run(with("analyze", options)), force);
+        }
+        Path project = write("project/src/main/java/a/A.java", "class A {}").getParent().getParent().getParent()
+                .getParent().getParent();
+        String[] source = {"--project", project.toString(), "--output", unowned.toString()};
+        assertEquals(1, run(with("source", source)));
+        assertEquals(1, run(with("source", with("--dry-run", source))));
+        assertEquals(List.of(unowned.resolve("notes.txt")), Files.list(unowned).collect(Collectors.toList()));
     }
 
     @Test
