@@ -46,7 +46,7 @@ public final class Replacements {
 
     /** {@code file} is about to be written: its previous content, or its absence, comes back on rollback. */
     public void writing(Path file) throws IOException {
-        byte[] before = Files.isRegularFile(file) ? Files.readAllBytes(file) : null;
+        byte[] before = Files.isRegularFile(file) ? FileUtil.readBytes(file) : null;
         undo.push(() -> {
             if (before == null) {
                 Files.deleteIfExists(file);

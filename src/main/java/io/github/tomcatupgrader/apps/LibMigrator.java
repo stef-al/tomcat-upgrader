@@ -1,6 +1,7 @@
 package io.github.tomcatupgrader.apps;
 
 import java.io.IOException;
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -156,12 +157,6 @@ public final class LibMigrator {
     }
 
     /**
-     * Handles the class loader entries of catalina.properties: extra directories below CATALINA_BASE or
-     * CATALINA_HOME (shared/lib, lib/ext, ...) are migrated like lib/; entries outside the installation are reported.
-     *
-     * @param ownsHome whether the new CATALINA_HOME was created by this run (otherwise it is not written to)
-     */
-    /**
      * The directories and jars from outside CATALINA_BASE and CATALINA_HOME that catalina.properties adds to the class
      * loaders: the new installation uses them where they are, like the old one.
      */
@@ -175,24 +170,43 @@ public final class LibMigrator {
             }
             for (String item : PropertiesFile.listItems(v)) {
                 String raw = item.replace("\"", "").trim();
-                if (raw.startsWith("${catalina.base}") || raw.startsWith("${catalina.home}")) {
-                    continue;
-                }
-                String path = ctx.resolve(raw).replace("/*.jar", "").replace("\\*.jar", "");
-                try {
-                    Path dir = Paths.get(path);
-                    if (dir.isAbsolute()) {
-                        out.add(new WebappMigrator.SourceLocation(dir.normalize(), "the " + key + " entry " + raw
-                                + " of conf/catalina.properties", false));
-                    }
-                } catch (java.nio.file.InvalidPathException e) {
-                    // not a path (a URL): nothing on disk to keep apart
+                Path path = localLoaderPath(ctx.resolve(raw));
+                if (path != null && path.isAbsolute()) {
+                    out.add(new WebappMigrator.SourceLocation(path, "the " + key + " entry " + raw
+                            + " of conf/catalina.properties", false));
                 }
             }
         }
         return out;
     }
 
+    /** The local directory or jar Tomcat reads. Remote URLs have no local input to protect or scan. */
+    private static Path localLoaderPath(String entry) {
+        String path = entry;
+        if (path.endsWith("/*.jar") || path.endsWith("\\*.jar")) {
+            path = path.substring(0, path.length() - "*.jar".length());
+        }
+        try {
+            if (path.regionMatches(true, 0, "file:", 0, 5)) {
+                URI uri = URI.create(path);
+                if ("localhost".equalsIgnoreCase(uri.getAuthority()) && uri.getRawQuery() == null
+                        && uri.getRawFragment() == null) {
+                    uri = URI.create("file:" + uri.getRawPath());
+                }
+                return Paths.get(uri).normalize();
+            }
+            return path.contains("://") ? null : Paths.get(path).normalize();
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    /**
+     * Handles the class loader entries of catalina.properties: extra directories below CATALINA_BASE or
+     * CATALINA_HOME (shared/lib, lib/ext, ...) are migrated like lib/; entries outside the installation are reported.
+     *
+     * @param ownsHome whether the new CATALINA_HOME was created by this run (otherwise it is not written to)
+     */
     public void migrateLoaderPaths(String catalinaProperties, Path srcBase, Path srcHome, Path outBase, Path outHome,
             boolean ownsHome) throws IOException {
         PropertiesFile p = PropertiesFile.parse(catalinaProperties);
@@ -249,12 +263,11 @@ public final class LibMigrator {
                             .build());
                     continue;
                 }
-                String path = ctx.resolve(raw);
-                Path dir = Paths.get(path.replace("/*.jar", "").replace("\\*.jar", ""));
+                Path dir = localLoaderPath(ctx.resolve(raw));
                 List<String> javaxJars = new ArrayList<>();
-                if (Files.isDirectory(dir)) {
+                if (dir != null && (Files.isDirectory(dir) || Files.isRegularFile(dir))) {
                     try {
-                        for (Path j : FileUtil.list(dir)) {
+                        for (Path j : Files.isDirectory(dir) ? FileUtil.list(dir) : List.of(dir)) {
                             if (j.toString().endsWith(".jar")) {
                                 ArchiveScanner.Result r = new ArchiveScanner(Namespaces.TOMCAT, 2000).scan(j);
                                 if (!r.javaxPackages.isEmpty()) {

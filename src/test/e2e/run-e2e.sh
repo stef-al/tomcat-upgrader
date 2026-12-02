@@ -749,6 +749,15 @@ if want shared; then
     check "B: deploys A's copy where it is" has "$OB/upgrade-report/migration-report.md" \
         "GET /invoice/index.html -> HTTP 200"
     check "B: recorded as one that uses the copy" has "$X/.tomcat-upgrader-copies" "copy: invoice  for: $(real "$OB")"
+    # A third installation declares the same deployment directly under Host in server.xml.
+    INLINE="$OUT/$CURRENT-inline9"
+    OI="$OUT/inline-target/$CURRENT-inline11"
+    source9 "$INLINE"
+    sed -i "s|</Host>|<Context path=\"/billing\" docBase=\"../../$CURRENT-copies/invoice\"/></Host>|" "$INLINE/conf/server.xml"
+    tcu migrate --source "$INLINE" --output "$OI" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA"
+    check "inline Context: relocated Host still points to the shared copy" has "$OI/conf/server.xml" "$X/invoice"
+    check "inline Context: installation recorded in the store" has "$X/.tomcat-upgrader-copies" \
+        "copy: invoice  for: $(real "$OI")"
     rm "$A/conf/Catalina/localhost/invoice.xml"
     COPY=$(tree_sum "$X/invoice")
     tcu migrate --source "$A" --output "$OA" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" \
@@ -759,7 +768,11 @@ if want shared; then
     rm "$B/conf/Catalina/localhost/invoice.xml"
     tcu migrate --source "$B" --output "$OB" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" --force
     check "B without the application: rerun succeeded" rc_is 0
-    check "B without the application: the last one removed the copy" absent "$X/invoice"
+    check "inline Context: still serves the application after both descriptor users leave" served_by "$OI" /billing/index.html
+    cp "$TC9_HOME/conf/server.xml" "$INLINE/conf/server.xml"
+    tcu migrate --source "$INLINE" --output "$OI" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" --force
+    check "last inline Context removed: rerun succeeded" rc_is 0
+    check "last inline Context removed: unused copy retired" absent "$X/invoice"
 
     # two migrations of one output: the second stops while the first holds it, the first then fails alone
     O="$OUT/$CURRENT-c11"
@@ -797,6 +810,17 @@ if want shared; then
     check "--force: the first one fails writing its report" test "$FIRST_RC" = 1
     check "--force: the previous result is back as it was" test "$(tree_sum "$O")" = "$BEFORE"
     check "--force: and still answers" served_by "$O" /inventory/index.html
+
+    # A writer must also yield when an existing output is the input of an unfinished migration.
+    MANAGED="$O"
+    O="$OUT/$CURRENT-reader11"
+    hold --source "$MANAGED/conf" --output "$O" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" --force
+    tcu migrate --source "$OUT/$CURRENT-c9" --output "$MANAGED" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" --force
+    check "writer stops while another process reads the managed source" rc_is 1
+    check "writer identifies the busy input" has "$OUT/$CURRENT.log" "Another migration is reading $MANAGED"
+    release
+    check "failed reader rolled back its own output" absent "$O"
+    check "input stayed unchanged throughout" test "$(tree_sum "$MANAGED")" = "$BEFORE"
 
     # a Host whose appBase is in the previous output, which --force would replace: refused before anything moves
     D="$OUT/$CURRENT-d9"
