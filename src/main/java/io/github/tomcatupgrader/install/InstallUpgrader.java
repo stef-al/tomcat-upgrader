@@ -13,6 +13,7 @@ import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import io.github.tomcatupgrader.apps.ExternalCopies;
 import io.github.tomcatupgrader.apps.LibMigrator;
 import io.github.tomcatupgrader.apps.WebappMigrator;
 import io.github.tomcatupgrader.config.ConfMigrator;
@@ -103,6 +104,8 @@ public final class InstallUpgrader {
         Distribution dist = new Distribution(o.cacheDir, o.mirror, o.offline, o.allowUnverified);
         resolveTarget(dist);
         resolveJava();
+        // ${...} in server.xml resolve with catalina.properties: the output checks read the Hosts already
+        ConfMigrator.loadProperties(ctx, src.conf);
         planOutput();
         report.meta("Target version", ctx.targetVersion + " (" + ctx.targetVersion.eeLevel() + ", Servlet "
                 + ctx.targetVersion.servletSpec() + ")");
@@ -128,7 +131,6 @@ public final class InstallUpgrader {
         }
 
         Log.step("Migrating scripts and JVM options");
-        ConfMigrator.loadProperties(ctx, src.conf);
         collectSystemProperties();
         scripts();
         Log.step("Migrating configuration (%s)", src.conf);
@@ -166,6 +168,12 @@ public final class InstallUpgrader {
             new io.github.tomcatupgrader.vendor.OpenTextChecks(ctx).run(migratedEnv, FileUtil.read(!o.dryRun
                     && Files.isRegularFile(migratedServerXml) ? migratedServerXml : src.conf.resolve("server.xml")),
                     oldServiceName, newServiceName);
+        }
+        if (!o.dryRun) {
+            // the copies in directories of copies that the new configuration uses: other migrations keep them
+            Path marker = outRoot.resolve(MARKER);
+            ctx.replacements.writing(marker);
+            FileUtil.write(marker, marker(outRoot, ctx.copiesInUse));
         }
 
         if (!o.dryRun) {
@@ -297,9 +305,7 @@ public final class InstallUpgrader {
                 : src.base.resolveSibling(src.base.getFileName() + "-migrated");
         // the same read-only checks in a dry run, so that it fails where the migration would
         boolean checkOutput = !o.dryRun || o.output != null;
-        if (checkOutput) {
-            checkOutputDirectory(outRoot);
-        }
+        boolean homeOutput = false;
         String major = String.valueOf(ctx.targetVersion.major());
         switch (src.layout) {
             case DEBIAN: {
@@ -332,9 +338,7 @@ public final class InstallUpgrader {
                     ctx.outBase = outRoot;
                     ctx.outHome = o.targetHome != null ? o.targetHome.toAbsolutePath().normalize()
                             : outRoot.resolveSibling(outRoot.getFileName() + "-home");
-                    if (checkOutput && o.targetHome == null) {
-                        checkOutputDirectory(ctx.outHome);
-                    }
+                    homeOutput = o.targetHome == null;
                 } else {
                     ctx.outHome = outRoot;
                     ctx.outBase = outRoot;
@@ -349,9 +353,57 @@ public final class InstallUpgrader {
         }
         report.meta("New CATALINA_HOME", finalHome);
         report.meta("New CATALINA_BASE", finalBase);
-        // a directory given for external applications is checked on its own, also in a dry run without --output
+        // inputs that another migration is writing are not complete yet
+        ctx.checkNotLocked(src.base, LOCK, "--source");
+        ctx.checkNotLocked(src.home, LOCK, "--source");
+        if (o.targetHome != null) {
+            ctx.checkNotLocked(o.targetHome, LOCK, "--target-home");
+        }
+        // what the migration reads besides the installation: nothing of it may lie where the run writes. All of it is
+        // checked before anything moves, also in a dry run.
+        List<WebappMigrator.SourceLocation> reads = whatTheMigrationReads();
+        Map<Path, String> outputs = new LinkedHashMap<>();
+        if (checkOutput) {
+            outputs.put(outRoot, "--output");
+            if (homeOutput) {
+                outputs.put(ctx.outHome, "the new CATALINA_HOME next to --output");
+            }
+        }
+        // where things go first (a directory given for external applications is checked on its own, also in a dry run
+        // without --output), then what is there, with the locks taken
+        for (Path p : outputs.keySet()) {
+            checkOutputLocation(p, reads);
+        }
         if (o.externalAppsDir != null) {
-            checkExternalAppsDir(o.externalAppsDir);
+            checkExternalAppsLocation(o.externalAppsDir, reads, outputs.keySet());
+        }
+        for (Map.Entry<Path, String> e : outputs.entrySet()) {
+            checkOutputContents(e.getKey(), e.getValue());
+        }
+        if (o.externalAppsDir != null) {
+            checkExternalAppsContents(o.externalAppsDir);
+        }
+        // directories of copies that applications are deployed from: the run records there that it uses them
+        for (WebappMigrator.SourceLocation s : reads) {
+            Path copies = s.application ? ExternalCopies.directoryOf(s.path) : null;
+            // one that this user cannot write to is only read (the report says what that means)
+            if (copies != null && Files.isWritable(copies)) {
+                ctx.lock(copies, ExternalCopies.LOCK, "a directory of copies that applications are deployed from");
+            }
+        }
+        // and those of the copies that the previous result used: the run gives up there what it no longer uses
+        Set<String> previous = replaced.contains(outRoot) ? recordedUses(outRoot) : null;
+        for (String used : previous == null ? Set.<String>of() : previous) {
+            Path copies;
+            try {
+                copies = ExternalCopies.directoryOf(Paths.get(used));
+            } catch (java.nio.file.InvalidPathException e) {
+                continue;
+            }
+            ctx.previousUses.add(used);
+            if (copies != null && Files.isWritable(copies)) {
+                ctx.lock(copies, ExternalCopies.LOCK, "a directory of copies that the previous result used");
+            }
         }
         ctx.outputDirs.addAll(owned);
         if (!o.dryRun) {
@@ -362,65 +414,234 @@ public final class InstallUpgrader {
             }
             for (Path p : owned) {
                 if (!replaced.contains(p)) {
-                    // a new output: a failed run leaves the directory as it found it (absent, or with its dot entries)
-                    boolean existed = Files.isDirectory(p);
+                    // a new output: what the run writes there goes again if it fails (the directory itself, when the
+                    // run created it, goes with its lock)
                     Set<String> kept = new HashSet<>();
-                    for (Path e : existed ? FileUtil.list(p) : List.<Path>of()) {
+                    for (Path e : FileUtil.list(p)) {
                         kept.add(FileUtil.fileName(e));
                     }
                     ctx.replacements.onRollback(() -> {
-                        if (!existed) {
-                            FileUtil.deleteTree(p);
-                        } else {
-                            for (Path e : FileUtil.list(p)) {
-                                if (!kept.contains(FileUtil.fileName(e))) {
-                                    FileUtil.deleteTree(e);
-                                }
+                        for (Path e : FileUtil.list(p)) {
+                            if (!kept.contains(FileUtil.fileName(e))) {
+                                FileUtil.deleteTree(e);
                             }
                         }
                     });
                 }
-                Files.createDirectories(p);
-                FileUtil.write(p.resolve(MARKER), OUTPUT_HEADER + "\nexcept the entries whose names start with a "
-                        + "dot, as long as this file names the directory:\ndirectory: " + p.toRealPath() + "\n");
+                Path marker = p.resolve(MARKER);
+                ctx.replacements.writing(marker);
+                FileUtil.write(marker, marker(p, null));
             }
         }
     }
+
+    /**
+     * What the migration reads besides the installation itself, and what the new configuration may keep using from
+     * there: the app bases, legacy app bases and xmlBase directories of the Hosts, the applications that context
+     * descriptors point to, and what catalina.properties adds to the class loaders from elsewhere.
+     */
+    private List<WebappMigrator.SourceLocation> whatTheMigrationReads() throws IOException {
+        TomcatInstallation src = ctx.source;
+        List<WebappMigrator.SourceLocation> reads = new ArrayList<>();
+        Path serverXml = src.conf.resolve("server.xml");
+        if (Files.isRegularFile(serverXml)) {
+            reads.addAll(new WebappMigrator(ctx, src.base, src.conf, ctx.outBase, outConf, pathMap)
+                    .sourceLocations(FileUtil.read(serverXml)));
+        }
+        Path cp = src.conf.resolve("catalina.properties");
+        if (Files.isRegularFile(cp)) {
+            reads.addAll(LibMigrator.loaderLocations(ctx, FileUtil.read(cp)));
+        }
+        return reads;
+    }
+
+    /** The lock that a run holds on each output while it may change it. */
+    public static final String LOCK = MARKER + ".lock";
 
     /**
      * Whether the marker in {@code dir} says that migrate created this very directory: a copy of an output, a
      * directory that only holds reports or a CATALINA_HOME that a migration used is not one.
      */
-    static boolean createdByMigrate(Path dir) throws IOException {
+    public static boolean createdByMigrate(Path dir) throws IOException {
         Path marker = dir.resolve(MARKER);
-        if (!Files.isRegularFile(marker, java.nio.file.LinkOption.NOFOLLOW_LINKS) || Files.size(marker) > 65536) {
+        if (!Files.isRegularFile(marker, java.nio.file.LinkOption.NOFOLLOW_LINKS) || Files.size(marker) > (1 << 20)) {
             return false;
         }
         // the marker of an output, not the manifest of a directory of copies, and naming this very directory
         List<String> lines = FileUtil.read(marker).lines().collect(java.util.stream.Collectors.toList());
-        return !lines.isEmpty() && lines.get(0).equals(OUTPUT_HEADER) && lines.contains("directory: " + dir.toRealPath());
+        return !lines.isEmpty() && OUTPUT_HEADERS.matcher(lines.get(0)).matches()
+                && lines.contains("directory: " + dir.toRealPath());
     }
 
     /** The first line of the marker of an output. */
     private static final String OUTPUT_HEADER = "tomcat-upgrader created this directory as the output of migrate. "
             + "migrate --force replaces what it holds,";
+    /** The first lines of the markers of all builds: the earliest ones named their version after the tool. */
+    private static final java.util.regex.Pattern OUTPUT_HEADERS = java.util.regex.Pattern.compile(
+            "tomcat-upgrader( \\S+)? created this directory as the output of migrate\\. migrate --force replaces what it "
+                    + "holds,");
+    /** Starts the list of the copies of external applications that an output uses. */
+    private static final String USES = "The configuration here uses these copies of external applications, which the "
+            + "migrations that share their directories keep for it:";
+    private static final String USE = "uses: ";
+
+    /** The marker of the output {@code dir}, with the copies that it uses (when known). */
+    private static String marker(Path dir, java.util.Collection<String> uses) throws IOException {
+        StringBuilder text = new StringBuilder(OUTPUT_HEADER).append("\nexcept the entries whose names start with a "
+                + "dot, as long as this file names the directory:\ndirectory: ").append(dir.toRealPath()).append('\n');
+        if (uses != null) {
+            text.append(USES).append('\n');
+            for (String u : uses) {
+                text.append(USE).append(u).append('\n');
+            }
+        }
+        return text.toString();
+    }
 
     /**
-     * The directory for copies of external applications: what any location of the output must be (a directory, apart
-     * from the inputs, without leftovers of an interrupted run), but neither an output itself nor one of another run.
+     * What the output that holds the CATALINA_BASE {@code base} records about the copies of external applications that
+     * it uses: their real paths, or null when nothing says so (no output of migrate is there any more, or an earlier
+     * build made it).
      */
-    private void checkExternalAppsDir(Path dir) throws IOException {
-        checkOutputLocation(dir);
-        Path n = dir.toAbsolutePath().normalize();
-        for (Path out : owned) {
-            if (n.equals(out.toAbsolutePath().normalize())) {
+    public static Set<String> recordedUses(Path base) throws IOException {
+        if (!Files.isDirectory(base)) {
+            return null;
+        }
+        for (Path d = base.toRealPath(); d != null; d = d.getParent()) {
+            if (createdByMigrate(d)) {
+                List<String> lines = FileUtil.read(d.resolve(MARKER)).lines().collect(java.util.stream.Collectors
+                        .toList());
+                if (!lines.contains(USES)) {
+                    return null;
+                }
+                Set<String> uses = new HashSet<>();
+                for (String line : lines) {
+                    if (line.startsWith(USE)) {
+                        uses.add(line.substring(USE.length()));
+                    }
+                }
+                return uses;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Where the copies of external applications go: apart from what the migration reads, from the outputs and from
+     * other outputs and directories of copies around it.
+     */
+    private void checkExternalAppsLocation(Path dir, List<WebappMigrator.SourceLocation> reads,
+            java.util.Collection<Path> outputs) throws IOException {
+        FileUtil.requireDirectory(dir, "--external-apps-dir");
+        for (Path in : inputs()) {
+            FileUtil.requireSeparatePaths(in, dir);
+        }
+        Path n = FileUtil.real(dir);
+        for (Path out : outputs) {
+            Path ro = FileUtil.real(out);
+            if (n.equals(ro)) {
                 throw new IllegalArgumentException("--external-apps-dir " + dir + " is the output itself: give a "
                         + "directory of its own, or none for external-apps/ in the output");
             }
+            if (n.startsWith(ro)) {
+                throw new IllegalArgumentException("--external-apps-dir " + dir + " is inside the output " + out
+                        + ", which migrate --force replaces as a whole, with the copies of other migrations there: give "
+                        + "a directory outside it");
+            }
+            if (ro.startsWith(n)) {
+                throw new IllegalArgumentException("--external-apps-dir " + dir + " contains the output " + out
+                        + ": give a directory of its own");
+            }
         }
+        for (WebappMigrator.SourceLocation s : reads) {
+            Path r = FileUtil.real(s.path);
+            if (n.startsWith(r)) {
+                throw new IllegalArgumentException("--external-apps-dir " + dir + " is inside " + s.path + ", "
+                        + s.what + ": give a directory outside it");
+            }
+            // applications may be deployed from copies there; nothing else the migration reads is there
+            if (r.startsWith(n) && !s.application) {
+                throw new IllegalArgumentException("--external-apps-dir " + dir + " contains " + s.path + ", "
+                        + s.what + ": give a directory of its own");
+            }
+        }
+        requireNotInside(dir, "--external-apps-dir " + dir);
+    }
+
+    /** The directory for copies of external applications: locked for the run, and no output nor leftover there. */
+    private void checkExternalAppsContents(Path dir) throws IOException {
+        ctx.lock(dir, ExternalCopies.LOCK, "--external-apps-dir");
         if (Files.isDirectory(dir) && createdByMigrate(dir)) {
             throw new IOException("--external-apps-dir " + dir + " is the output of a migration (" + MARKER
                     + "): give a directory of its own");
+        }
+        if (Files.exists(dir.resolve(PREVIOUS), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException(dir.resolve(PREVIOUS) + " holds what an interrupted migration was replacing: "
+                    + "move it back into " + dir + ", or remove it, and run again");
+        }
+        FileUtil.requireNoLinksInto(dir, inputs());
+    }
+
+    /**
+     * {@code p} must not lie in the output of another migration, which migrate --force replaces as a whole, nor in a
+     * directory of copies that migrations share.
+     */
+    private static void requireNotInside(Path p, String label) throws IOException {
+        for (Path a = FileUtil.real(p).getParent(); a != null; a = a.getParent()) {
+            if (createdByMigrate(a)) {
+                throw new IOException(label + " is inside " + a + ", the output of another migration, which migrate "
+                        + "--force replaces as a whole: choose a directory outside it");
+            }
+            if (ExternalCopies.managesCopies(a)) {
+                throw new IOException(label + " is inside " + a + ", a directory of copies of external applications "
+                        + "that migrations share: choose a directory outside it");
+            }
+        }
+    }
+
+    /**
+     * A previous result that --force replaces must not hold the output of another migration or a directory of copies
+     * that migrations share (an earlier build allowed one there): replacing it would take them away.
+     */
+    private static void requireNothingOfOthers(Path output) throws IOException {
+        Path root = output.toRealPath();
+        Files.walkFileTree(root, new java.nio.file.SimpleFileVisitor<Path>() {
+            @Override
+            public java.nio.file.FileVisitResult preVisitDirectory(Path dir,
+                    java.nio.file.attribute.BasicFileAttributes attrs) throws IOException {
+                if (!dir.equals(root) && createdByMigrate(dir)) {
+                    throw new IOException("Output " + output + " holds " + dir + ", the output of another migration: "
+                            + "move it out of " + output + " first");
+                }
+                if (!dir.equals(root) && ExternalCopies.managesCopies(dir)) {
+                    throw new IOException("Output " + output + " holds " + dir + ", a directory of copies of external "
+                            + "applications that migrations share: move it out of " + output + " first");
+                }
+                return java.nio.file.FileVisitResult.CONTINUE;
+            }
+
+            @Override
+            public java.nio.file.FileVisitResult visitFileFailed(Path file, IOException exc) throws IOException {
+                throw new IOException("Cannot check the existing output " + output + ": " + exc.getMessage(), exc);
+            }
+        });
+    }
+
+    /**
+     * {@code s}, which the migration reads, must be neither in the output {@code dir}, which migrate --force replaces,
+     * nor around it.
+     */
+    private static void requireApart(Path dir, WebappMigrator.SourceLocation s) throws IOException {
+        Path r = FileUtil.real(s.path);
+        Path d = FileUtil.real(dir);
+        if (r.startsWith(d)) {
+            throw new IllegalArgumentException(Character.toUpperCase(s.what.charAt(0)) + s.what.substring(1) + " is "
+                    + s.path + ", inside the output " + dir + ", which migrate --force replaces as a whole: move it out "
+                    + "of there first");
+        }
+        if (d.startsWith(r)) {
+            throw new IllegalArgumentException("The output " + dir + " is inside " + s.path + ", " + s.what
+                    + ", which the migration reads: choose a directory outside it");
         }
     }
 
@@ -479,50 +700,48 @@ public final class InstallUpgrader {
         ctx.replacements.rollback();
     }
 
-    private void checkOutputDirectory(Path output) throws IOException {
-        checkOutputLocation(output, true);
-    }
-
-    private void checkOutputLocation(Path output) throws IOException {
-        checkOutputLocation(output, false);
+    /** Where an output goes: apart from what the migration reads, and from other outputs and directories of copies. */
+    private void checkOutputLocation(Path output, List<WebappMigrator.SourceLocation> reads) throws IOException {
+        FileUtil.requireDirectory(output, "Output");
+        for (Path in : inputs()) {
+            FileUtil.requireSeparatePaths(in, output);
+        }
+        for (WebappMigrator.SourceLocation s : reads) {
+            requireApart(output, s);
+        }
+        requireNotInside(output, "Output " + output);
     }
 
     /**
-     * An output must not overlap what the migration reads, must be empty unless --force replaces a previous result
-     * there, and must not contain links into the inputs.
+     * What an output holds: locked for the run, it is empty unless --force replaces a previous result of migrate
+     * there, which holds nothing of other migrations.
      */
-    private void checkOutputLocation(Path output, boolean empty) throws IOException {
-        FileUtil.requireDirectory(output, output.equals(o.externalAppsDir) ? "--external-apps-dir" : "Output");
-        List<Path> inputs = inputs();
-        for (Path in : inputs) {
-            FileUtil.requireSeparatePaths(in, output);
+    private void checkOutputContents(Path output, String what) throws IOException {
+        ctx.lock(output, LOCK, what);
+        if (Files.isDirectory(output) && ExternalCopies.isCopiesDirectory(output)) {
+            throw new IOException("Output directory " + output + " holds copies of external applications ("
+                    + ExternalCopies.MANIFEST + "), which other migrations may use: choose another directory");
         }
-        if (empty) {
-            if (Files.isDirectory(output) && io.github.tomcatupgrader.apps.ExternalCopies.isCopiesDirectory(output)) {
-                throw new IOException("Output directory " + output + " holds copies of external applications ("
-                        + io.github.tomcatupgrader.apps.ExternalCopies.MANIFEST + "), which other migrations may "
-                        + "use: choose another directory");
+        if (Files.isDirectory(output) && FileUtil.list(output).stream()
+                .anyMatch(p -> !FileUtil.fileName(p).startsWith("."))) {
+            if (!o.force) {
+                throw new IOException("Output directory " + output + " is not empty (use --force to replace a "
+                        + "previous result of migrate)");
             }
-            if (Files.isDirectory(output) && FileUtil.list(output).stream()
-                    .anyMatch(p -> !FileUtil.fileName(p).startsWith("."))) {
-                if (!o.force) {
-                    throw new IOException("Output directory " + output + " is not empty (use --force to replace a "
-                            + "previous result of migrate)");
-                }
-                if (!createdByMigrate(output)) {
-                    throw new IOException("Output directory " + output + " is not empty, and nothing shows that "
-                            + "migrate created it (" + MARKER + " naming this directory): empty it or choose another "
-                            + "directory");
-                }
-                replaced.add(output);
+            if (!createdByMigrate(output)) {
+                throw new IOException("Output directory " + output + " is not empty, and nothing shows that "
+                        + "migrate created it (" + MARKER + " naming this directory): empty it or choose another "
+                        + "directory");
             }
-            owned.add(output);
+            requireNothingOfOthers(output);
+            replaced.add(output);
         }
+        owned.add(output);
         if (Files.exists(output.resolve(PREVIOUS), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
             throw new IOException(output.resolve(PREVIOUS) + " holds what an interrupted migration was replacing: "
                     + "move it back into " + output + ", or remove it, and run again");
         }
-        FileUtil.requireNoLinksInto(output, inputs);
+        FileUtil.requireNoLinksInto(output, inputs());
     }
 
     /** What the migration reads and never writes: the installation with its scripts and units, the target home. */

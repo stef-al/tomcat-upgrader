@@ -18,7 +18,7 @@
 #   MVN                                Maven command for building the Spring Boot applications (default: mvn)
 #
 # Scenarios: tarball101 tarball11 split11 legacy11 legacy101 debian windows container source springboot minor9 minor101
-#            opentext
+#            opentext shared
 #            (default: all)
 # Network scenarios: download springboot-real source-build (default with E2E_NETWORK=1)
 set -uo pipefail
@@ -39,7 +39,7 @@ if [ -z "${TCU:-}" ]; then
     TCU="java -jar $JAR"
 fi
 SCENARIOS=${*:-tarball101 tarball11 split11 legacy11 legacy101 debian windows container source springboot minor9 minor101 \
-    opentext \
+    opentext shared \
 ${E2E_NETWORK:+download springboot-real source-build}}
 TCU_NET=${TCU_NET:-$TCU}
 MVN=${MVN:-mvn}
@@ -104,12 +104,12 @@ plan() { # output options...: dry run of the migration into output that follows;
 same_findings() { # dry-run report, migration report (JSON): the same findings, verification aside
     python3 -I - "$1" "$2" <<'PY'
 import json, re, sys
-PAST = {"convert": "Converted ", "migrate": "Migrated ", "update": "Updated "}
+PAST = {"convert": "Converted ", "migrate": "Migrated ", "update": "Updated ", "remove": "Removed "}
 def findings(path):
     with open(path, encoding="utf-8") as f:
         found = json.load(f)["findings"]
     return sorted((x["rule"], x["severity"], x["fixed"], x["file"] or "",
-                   re.sub(r"^(Would (convert|migrate|update) |would be )",
+                   re.sub(r"^(Would (convert|migrate|update|remove) |would be )",
                           lambda m: PAST.get(m.group(2) or "", ""), x["message"] or ""))
                   for x in found if x["rule"] != "V701")
 sys.exit(0 if findings(sys.argv[1]) == findings(sys.argv[2]) else 1)
@@ -695,6 +695,190 @@ if want opentext; then
         check "patch upgrade: OTDS descriptor still active" exists "$O/conf/Catalina/localhost/otdsws.xml"
         check "patch upgrade: GET /otdsws/health -> 200" has "$R" "GET /otdsws/health -> HTTP 200"
         check "patch upgrade: GET /archive/status -> 200" has "$R" "GET /archive/status -> HTTP 200"
+    fi
+fi
+
+if want shared; then
+    CURRENT=shared
+    echo "== $CURRENT: outputs and directories of copies that migrations share"
+    # an external javax application, a JSP and a static page
+    APPS="$OUT/$CURRENT-apps"
+    for a in invoice inventory; do
+        mkdir -p "$APPS/$a/WEB-INF"
+        printf '%s ok' "$a" > "$APPS/$a/index.html"
+        printf '<%% javax.servlet.http.HttpServletRequest r = request; %%>%s jsp' "$a" > "$APPS/$a/index.jsp"
+        printf '<web-app xmlns="http://xmlns.jcp.org/xml/ns/javaee" version="4.0"/>' > "$APPS/$a/WEB-INF/web.xml"
+    done
+    source9() { # dir [application]: a Tomcat 9 whose descriptor deploys the external application
+        rm -rf "$1"
+        cp -a "$TC9_HOME" "$1"
+        rm -rf "$1/webapps/docs" "$1/webapps/examples"
+        mkdir -p "$1/conf/Catalina/localhost"
+        if [ -n "${2:-}" ]; then
+            printf '<Context docBase="%s"/>' "$2" > "$1/conf/Catalina/localhost/$(basename "$2").xml"
+        fi
+    }
+    served_by() { # base path: the migrated Tomcat in base answers path with 200
+        local r="$OUT/$CURRENT-verify"
+        rm -rf "$r"
+        $TCU verify --home "$1" --java-home "$TARGET_JAVA" --probe "$2" --report-dir "$r" > "$OUT/$CURRENT-verify.log" 2>&1
+        grep -q -- "GET $2 -> HTTP 200" "$r/migration-report.md"
+    }
+    real() { (cd "$1" && pwd -P); }
+    jar_of() { # commit: the jar that build committed, for upgrades from it
+        local j="$WORK/tcu-$1.jar"
+        [ -s "$j" ] || git -C "$ROOT" show "$1:dist/tomcat-upgrader.jar" > "$j" 2>/dev/null || rm -f "$j"
+        [ -s "$j" ] && echo "$j"
+    }
+
+    # two installations deploy one converted copy: it stays until neither does
+    A="$OUT/$CURRENT-a9"
+    B="$OUT/$CURRENT-b9"
+    X="$OUT/$CURRENT-copies"
+    OA="$OUT/$CURRENT-a11"
+    OB="$OUT/$CURRENT-b11"
+    source9 "$A" "$APPS/invoice"
+    tcu migrate --source "$A" --output "$OA" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" \
+        --external-apps-dir "$X"
+    check "A: converted into the directory of copies" exists "$X/invoice/index.html"
+    source9 "$B" "$X/invoice"
+    plan "$OB" --source "$B" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA"
+    tcu migrate --source "$B" --output "$OB" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" --verify \
+        --probe /invoice/index.html
+    check "B: dry run planned exactly what the migration did" same_plan "$OB"
+    check "B: deploys A's copy where it is" has "$OB/upgrade-report/migration-report.md" \
+        "GET /invoice/index.html -> HTTP 200"
+    check "B: recorded as one that uses the copy" has "$X/.tomcat-upgrader-copies" "copy: invoice  for: $(real "$OB")"
+    rm "$A/conf/Catalina/localhost/invoice.xml"
+    COPY=$(tree_sum "$X/invoice")
+    tcu migrate --source "$A" --output "$OA" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" \
+        --external-apps-dir "$X" --force
+    check "A without the application: rerun succeeded" rc_is 0
+    check "A without the application: the copy B deploys stays as it was" test "$(tree_sum "$X/invoice")" = "$COPY"
+    check "A without the application: B still answers" served_by "$OB" /invoice/index.html
+    rm "$B/conf/Catalina/localhost/invoice.xml"
+    tcu migrate --source "$B" --output "$OB" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" --force
+    check "B without the application: rerun succeeded" rc_is 0
+    check "B without the application: the last one removed the copy" absent "$X/invoice"
+
+    # two migrations of one output: the second stops while the first holds it, the first then fails alone
+    O="$OUT/$CURRENT-c11"
+    R="$OUT/$CURRENT-c-report"
+    hold() { # options...: a migration in the background that holds the output until its report is read, then fails
+        rm -rf "$R"
+        mkdir -p "$R/migration-report.json"
+        mkfifo "$R/migration-report.md"
+        $TCU migrate "$@" --report-dir "$R" > "$OUT/$CURRENT-first.log" 2>&1 &
+        FIRST=$!
+        for _ in $(seq 240); do
+            [ -e "$O/.tomcat-upgrader.lock" ] && break
+            sleep 0.25
+        done
+        sleep 3
+    }
+    release() { cat "$R/migration-report.md" > /dev/null; wait "$FIRST"; FIRST_RC=$?; }
+    source9 "$OUT/$CURRENT-c9" "$APPS/inventory"
+    hold --source "$OUT/$CURRENT-c9" --output "$O" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA"
+    tcu migrate --source "$OUT/$CURRENT-c9" --output "$O" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" --force
+    check "a second migration of an output in use stops" rc_is 1
+    check "it names the migration in progress" has "$OUT/$CURRENT.log" "Another migration is using $O"
+    tcu analyze --source "$OUT/$CURRENT-c9" --output "$O" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" --force
+    check "so does its dry run" rc_is 1
+    release
+    check "the first one fails writing its report" test "$FIRST_RC" = 1
+    check "and removes the new output it created" absent "$O"
+    tcu migrate --source "$OUT/$CURRENT-c9" --output "$O" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA"
+    check "a migration afterwards succeeds" rc_is 0
+    BEFORE=$(tree_sum "$O")
+    hold --source "$OUT/$CURRENT-c9" --output "$O" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" --force
+    tcu migrate --source "$OUT/$CURRENT-c9" --output "$O" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" --force
+    check "--force: a second replacement of an output in use stops" rc_is 1
+    release
+    check "--force: the first one fails writing its report" test "$FIRST_RC" = 1
+    check "--force: the previous result is back as it was" test "$(tree_sum "$O")" = "$BEFORE"
+    check "--force: and still answers" served_by "$O" /inventory/index.html
+
+    # a Host whose appBase is in the previous output, which --force would replace: refused before anything moves
+    D="$OUT/$CURRENT-d9"
+    OD="$OUT/$CURRENT-d11"
+    source9 "$D"
+    cp -a "$APPS/inventory" "$D/webapps/shop"
+    tcu migrate --source "$D" --output "$OD" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA"
+    sed -i "s|appBase=\"webapps\"|appBase=\"$OD/webapps\"|" "$D/conf/server.xml"
+    BEFORE=$(tree_sum "$OD")
+    tcu analyze --source "$D" --output "$OD" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" --force
+    check "appBase in the output: dry run refused" rc_is 64
+    tcu migrate --source "$D" --output "$OD" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" --force
+    check "appBase in the output: migration refused" rc_is 64
+    check "appBase in the output: the output is as it was" test "$(tree_sum "$OD")" = "$BEFORE"
+    check "appBase in the output: and still serves shop" served_by "$OD" /shop/index.html
+
+    # a directory of copies inside an application: refused at once
+    source9 "$OUT/$CURRENT-e9" "$APPS/invoice"
+    timeout 120 $TCU migrate --source "$OUT/$CURRENT-e9" --output "$OUT/$CURRENT-e11" --target-home "$TC11_HOME" \
+        --java-home "$TARGET_JAVA" --external-apps-dir "$APPS/invoice/copies" > "$OUT/$CURRENT.log" 2>&1
+    RC=$?
+    check "copies inside the application: refused" rc_is 64
+    check "copies inside the application: nothing created" absent "$APPS/invoice/copies"
+
+    # with an earlier build, two installations kept their copies in A's output: --force no longer replaces it
+    OLD=$(jar_of 3a0d2d2)
+    if [ -n "$OLD" ]; then
+        source9 "$OUT/$CURRENT-f9" "$APPS/invoice"
+        source9 "$OUT/$CURRENT-g9" "$APPS/inventory"
+        OF="$OUT/$CURRENT-f11"
+        OG="$OUT/$CURRENT-g11"
+        java -jar "$OLD" migrate --source "$OUT/$CURRENT-f9" --output "$OF" --target-home "$TC11_HOME" \
+            --java-home "$TARGET_JAVA" --external-apps-dir "$OF/external-apps" > "$OUT/$CURRENT-old.log" 2>&1
+        java -jar "$OLD" migrate --source "$OUT/$CURRENT-g9" --output "$OG" --target-home "$TC11_HOME" \
+            --java-home "$TARGET_JAVA" --external-apps-dir "$OF/external-apps" >> "$OUT/$CURRENT-old.log" 2>&1
+        check "3a0d2d2: B's copy in A's output" exists "$OF/external-apps/inventory/index.html"
+        BEFORE=$(tree_sum "$OF")
+        tcu migrate --source "$OUT/$CURRENT-f9" --output "$OF" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" \
+            --external-apps-dir "$OF/external-apps" --force
+        check "copies inside the output: refused" rc_is 64
+        tcu migrate --source "$OUT/$CURRENT-f9" --output "$OF" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" \
+            --force
+        check "an output that holds copies others use: not replaced" rc_is 1
+        tcu migrate --source "$OUT/$CURRENT-g9" --output "$OG" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" \
+            --external-apps-dir "$OF/external-apps" --force
+        check "copies inside another migration's output: refused" rc_is 1
+        check "A's output is as it was" test "$(tree_sum "$OF")" = "$BEFORE"
+        check "B still answers" served_by "$OG" /inventory/index.html
+    else
+        echo "  skip  the earlier builds are not in this checkout"
+    fi
+
+    # outputs and copies of earlier builds are replaced in place
+    OLD=$(jar_of 242b1fe)
+    if [ -n "$OLD" ]; then
+        H="$OUT/$CURRENT-h9"
+        OH="$OUT/$CURRENT-h11"
+        XH="$OUT/$CURRENT-h-copies"
+        cp -a "$APPS/invoice" "$OUT/$CURRENT-h-invoice"
+        source9 "$H" "$OUT/$CURRENT-h-invoice"
+        java -jar "$OLD" migrate --source "$H" --output "$OH" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" \
+            --external-apps-dir "$XH" > "$OUT/$CURRENT-old.log" 2>&1
+        check "242b1fe: its manifest under the name of the output marker" has "$XH/.tomcat-upgrader" "copy: $CURRENT-h-invoice"
+        printf 'release 2' > "$OUT/$CURRENT-h-invoice/release.txt"
+        tcu migrate --source "$H" --output "$OH" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" \
+            --external-apps-dir "$XH" --force --verify --probe "/$CURRENT-h-invoice/index.html"
+        check "242b1fe: rerun succeeded" rc_is 0
+        check "242b1fe: the copy is replaced in place" exists "$XH/$CURRENT-h-invoice/release.txt"
+        check "242b1fe: no second copy" absent "$XH/Catalina-localhost"
+        check "242b1fe: the manifest has its own name now" absent "$XH/.tomcat-upgrader"
+        check "242b1fe: and records the copy" has "$XH/.tomcat-upgrader-copies" "copy: $CURRENT-h-invoice  for: $(real "$OH")"
+        check "242b1fe: the application answers" has "$OH/upgrade-report/migration-report.md" \
+            "GET /$CURRENT-h-invoice/index.html -> HTTP 200"
+    fi
+    OLD=$(jar_of dffd456)
+    if [ -n "$OLD" ]; then
+        source9 "$OUT/$CURRENT-i9"
+        java -jar "$OLD" migrate --source "$OUT/$CURRENT-i9" --output "$OUT/$CURRENT-i11" --target-home "$TC11_HOME" \
+            --java-home "$TARGET_JAVA" > "$OUT/$CURRENT-old.log" 2>&1
+        tcu migrate --source "$OUT/$CURRENT-i9" --output "$OUT/$CURRENT-i11" --target-home "$TC11_HOME" \
+            --java-home "$TARGET_JAVA" --force
+        check "dffd456: its output is replaced with --force" rc_is 0
     fi
 fi
 

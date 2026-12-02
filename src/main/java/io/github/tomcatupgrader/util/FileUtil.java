@@ -151,6 +151,11 @@ public final class FileUtil {
      * Where a write to {@code path} ends up: the real path of its deepest existing ancestor, links resolved, with the
      * rest appended. A dangling link counts as missing, since copying replaces the link itself.
      */
+    /** The real path of {@code path}: that of its nearest existing ancestor, with the rest of the path appended. */
+    public static Path real(Path path) throws IOException {
+        return resolveForWriting(path);
+    }
+
     static Path resolveForWriting(Path path) throws IOException {
         Path destination = path.toAbsolutePath().normalize();
         Path existing = destination;

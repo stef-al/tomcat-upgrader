@@ -94,6 +94,8 @@ public final class WebappMigrator {
     private final io.github.tomcatupgrader.config.ConfMigrator descriptors;
     /** The copies in a directory given with --external-apps-dir, which other migrations may use as well. */
     private ExternalCopies externals;
+    /** The directories of copies of this run, by real path: where its copies go, and where copies it deploys are. */
+    private final Map<Path, ExternalCopies> copiesDirs = new LinkedHashMap<>();
 
     public WebappMigrator(MigrationContext ctx, Path srcBase, Path srcConf, Path outBase, Path outConf,
             Map<String, String> pathMap) {
@@ -109,7 +111,8 @@ public final class WebappMigrator {
 
     // ------------------------------------------------------------------ inventory
 
-    public List<HostInfo> hosts(String serverXml) {
+    /** The Hosts of server.xml with their directories, as the old installation has them: nothing is reported yet. */
+    private List<HostInfo> readHosts(String serverXml) {
         List<HostInfo> out = new ArrayList<>();
         XmlDocument d = XmlDocument.parse(serverXml);
         for (XmlElement engine : d.root().descendants("Engine")) {
@@ -142,6 +145,49 @@ public final class WebappMigrator {
                 out.add(hi);
             }
         }
+        return out;
+    }
+
+    /** A place of the old installation that the migration reads, and that the new configuration may keep using. */
+    public static final class SourceLocation {
+        public final Path path;
+        /** What it is, for messages: "the appBase of Host localhost (Engine Catalina)". */
+        public final String what;
+        /** An application that a context descriptor points to (copies of applications may be deployed in place). */
+        public final boolean application;
+
+        public SourceLocation(Path path, String what, boolean application) {
+            this.path = path;
+            this.what = what;
+            this.application = application;
+        }
+    }
+
+    /**
+     * What the migration reads besides the configuration: the app bases, legacy app bases and xmlBase directories of
+     * all Hosts, and the applications outside them that context descriptors point to. Nothing is reported or written.
+     */
+    public List<SourceLocation> sourceLocations(String serverXml) throws IOException {
+        List<SourceLocation> out = new ArrayList<>();
+        for (HostInfo h : readHosts(serverXml)) {
+            String host = "Host " + h.name + " (Engine " + h.engine + ")";
+            out.add(new SourceLocation(h.srcAppBase, "the appBase of " + host, false));
+            out.add(new SourceLocation(h.srcLegacyAppBase, "the legacyAppBase of " + host, false));
+            if (h.xmlBase != null) {
+                out.add(new SourceLocation(h.srcXmlBase, "the xmlBase of " + host, false));
+            }
+            for (AppEntry a : apps(h)) {
+                if (a.external && !a.packaged) {
+                    out.add(new SourceLocation(a.src, "the application that " + descriptorLabel(a.descriptor)
+                            + " points to", true));
+                }
+            }
+        }
+        return out;
+    }
+
+    public List<HostInfo> hosts(String serverXml) {
+        List<HostInfo> out = readHosts(serverXml);
         // Directory names for hosts: host names are unique within an engine only, and pairs such as
         // public/eu-shop.example.com and public-eu/shop.example.com join alike: a number tells them apart
         Set<String> ids = new java.util.HashSet<>();
@@ -319,22 +365,8 @@ public final class WebappMigrator {
         return false;
     }
 
-    /**
-     * An application outside the installation must not lie in the output: --force replaces what the output holds,
-     * and the new configuration would point to what is gone.
-     */
-    private void requireOutsideTheOutput(AppEntry a) {
-        Path src = a.src.toAbsolutePath().normalize();
-        for (Path out : ctx.outputDirs) {
-            if (src.startsWith(out.toAbsolutePath().normalize())) {
-                throw new IllegalArgumentException(descriptorLabel(a.descriptor) + " points to " + a.src
-                        + ", which is in the output " + out + ": move the application out of it first");
-            }
-        }
-    }
-
     /** Whether {@code dest} can take the copy of {@code src}: free in this run, and not someone else's on disk. */
-    private boolean usable(Path dest, Path src) {
+    private boolean usable(Path dest, Path src) throws IOException {
         return free(dest, src) && (externals == null || externals.usable(dest));
     }
 
@@ -437,7 +469,7 @@ public final class WebappMigrator {
     public void migrateAll(String sourceServerXml, Path targetHome) throws IOException {
         List<HostInfo> hosts = hosts(sourceServerXml);
         if (ctx.options.externalAppsDir != null) {
-            externals = new ExternalCopies(ctx, externalDir(), outBase);
+            externals = copiesAt(externalDir(), true);
         }
         // descriptors outside conf/<engine>/<host> are copied into the new installation first: the steps below edit
         // or disable those copies, never the old files
@@ -453,10 +485,15 @@ public final class WebappMigrator {
         for (HostInfo h : hosts) {
             appsOf.put(h, apps(h));
             for (AppEntry a : appsOf.get(h)) {
+                // the sources of applications are never written over or removed (the old installation and maybe the
+                // new one keep using them); where they lie is checked before the output is touched
                 if (a.external && !a.packaged) {
-                    requireOutsideTheOutput(a);
                     if (externals != null) {
                         externals.use(a.src);
+                    }
+                    Path copies = ExternalCopies.directoryOf(a.src);
+                    if (copies != null) {
+                        copiesAt(copies, false).use(a.src);
                     }
                 }
             }
@@ -481,8 +518,15 @@ public final class WebappMigrator {
             legacyUsed |= legacyApps(h, staged);
             removeUnusedStockApps(h, present);
         }
-        if (externals != null) {
-            externals.retireTheOthers();
+        // with --force, this CATALINA_BASE gives up the copies it no longer uses: those of the previous result too
+        for (String used : ctx.previousUses) {
+            Path copies = ExternalCopies.directoryOf(Paths.get(used));
+            if (copies != null) {
+                copiesAt(copies, false);
+            }
+        }
+        for (ExternalCopies c : new ArrayList<>(copiesDirs.values())) {
+            c.retire();
         }
         if (legacyUsed) {
             ensureMigrationToolInLib();
@@ -668,7 +712,12 @@ public final class WebappMigrator {
             ctx.report.addApp(sum);
             return false;
         } else if (a.external && !convert) {
-            // nothing to convert: the application stays where it is and the descriptor keeps pointing to it
+            // nothing to convert: the application stays where it is and the descriptor keeps pointing to it; a copy
+            // that a migration made records this CATALINA_BASE as one that uses it, so that no migration removes it
+            Path copies = ExternalCopies.directoryOf(a.src);
+            if (copies != null) {
+                copiesAt(copies, false).deploys(a.src);
+            }
             sum.action = "kept in place (no conversion needed)";
             sum.output = a.src.toString();
             ctx.add(Rules.APP_EXTERNAL.finding(Severity.INFO).file(label).message("docBase is outside the installation "
@@ -813,7 +862,7 @@ public final class WebappMigrator {
      * Host when another application has that name or the directory holds something else there that is not ours to
      * replace (Tomcat does not deploy from there: the descriptor points to it).
      */
-    private Path externalDest(AppEntry a) {
+    private Path externalDest(AppEntry a) throws IOException {
         String fn = FileUtil.fileName(a.src);
         Path dest = externalDir().resolve(fn);
         if (usable(dest, a.src)) {
@@ -822,9 +871,30 @@ public final class WebappMigrator {
         String name = deploymentName(fn);
         dest = externalDir().resolve(a.host.id).resolve(fn);
         for (int n = 2; !usable(dest, a.src); n++) {
+            if (n > 1000) {
+                throw new IOException("Found no place for the copy of " + a.src + " in " + externalDir()
+                        + ": its candidates are all taken or in use");
+            }
             dest = externalDir().resolve(a.host.id).resolve(name + "-" + n + fn.substring(name.length()));
         }
         return dest;
+    }
+
+    /** The copies in {@code dir}, a directory of copies: where the copies of this run go, or one it deploys from. */
+    private ExternalCopies copiesAt(Path dir, boolean destination) throws IOException {
+        Path key = FileUtil.real(dir);
+        ExternalCopies c = copiesDirs.get(key);
+        if (c == null) {
+            // the lock was taken before anything changed; this takes it now if it was not (a directory that only
+            // holds copies this run deploys is only read when this user cannot write to it)
+            if (destination || Files.isWritable(dir)) {
+                ctx.lock(dir, ExternalCopies.LOCK, destination ? "--external-apps-dir" : "a directory of copies that "
+                        + "applications are deployed from");
+            }
+            c = new ExternalCopies(ctx, dir, outBase);
+            copiesDirs.put(key, c);
+        }
+        return c;
     }
 
     /** A path of the old installation as the report shows it: relative to CATALINA_BASE when inside. */

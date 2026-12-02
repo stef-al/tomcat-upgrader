@@ -149,19 +149,34 @@ would), and the Host points there. The same goes for an `xmlBase` there: the con
 `conf/xmlbase-<engine>-<host>` and migrated, edited or disabled only there. Descriptors in an `xmlBase` inside
 CATALINA_BASE but outside `conf/` are carried over to the same place. Hosts that would share the default
 `webapps-javaee` get one each, so that no Host deploys the applications of another; next to a Host that configured that
-directory itself, the others get theirs even when they have nothing to put there. Copies of external applications go to
-`external-apps/` (or `--external-apps-dir`), below a directory of their Host when another one has the same name. A
-directory given with `--external-apps-dir` may serve several migrations, which take turns (a run holds a lock on it
-until it is done): a `.tomcat-upgrader-copies` file there names each copy and the CATALINA_BASE it was made for. A copy
-is replaced only for that CATALINA_BASE and only with `--force`, set aside while the run lasts like the output, removed
-when the run succeeds and put back if it fails; a copy that the CATALINA_BASE no longer uses goes the same way, but
-never one that the new configuration still uses, such as an application that the installation now deploys from there. A
-failed run undoes only its own changes to that file. Whatever else is in the directory stays, and the copy goes
-elsewhere. Neither directory is taken for the other: an output is never a directory of copies, nor the reverse, and an
-application that the installation deploys from inside the output is refused, since `--force` replaces what is there. Two
-applications that would still deploy as one (`shop.war` and `shop/` in the same directory; `shop##2` is a version of its
-own) are an error: only the first one is migrated, and the context descriptor of the other is renamed to
-`*.xml.disabled`.
+directory itself, the others get theirs even when they have nothing to put there.
+
+Copies of external applications go to `external-apps/` (or `--external-apps-dir`), below a directory of their Host when
+another one has the same name. A directory given with `--external-apps-dir` may serve several migrations, which take
+turns (a run holds a lock on it until it is done): a `.tomcat-upgrader-copies` file there names each copy with every
+CATALINA_BASE that uses it, the one it was made for and those that deploy it where it is (an installation whose
+descriptor points to a converted copy), and the marker of each output lists the copies it uses. A copy is replaced only
+for a CATALINA_BASE that alone uses it, and only with `--force`, set aside while the run lasts like the output, removed
+when the run succeeds and put back if it fails; a new release for one CATALINA_BASE goes elsewhere while another one
+still uses the copy. With `--force`, a CATALINA_BASE gives up the copies it no longer uses, also in directories it only
+deployed from, and a copy goes once none of the CATALINA_BASEs recorded for it uses it any more: a CATALINA_BASE counts
+as no longer using it only when the marker of its output lists what it uses without it (an output that is gone, or that
+an earlier build made, keeps its copies). A copy that the old installation deploys from stays as well. An installation
+that you point at a copy by hand is not recorded: migrate it once, or remove such copies yourself. A failed run puts
+that file back as it found it. Whatever else is in the directory stays, and the copy goes elsewhere. The manifest that
+earlier builds kept under the name `.tomcat-upgrader` is read and renamed on the first run, so that their copies are
+replaced in place.
+
+Nothing that one migration writes may lie in what another one replaces, and nothing a migration reads may lie in what it
+writes. An output is never a directory of copies, nor the reverse, nor inside one, nor inside another output;
+`--external-apps-dir` is neither inside an output (which `--force` replaces as a whole) nor around one. A previous
+result that holds a directory of copies or another output, as earlier builds allowed, is not replaced. The app bases,
+legacy app bases and `xmlBase` directories of all Hosts, the applications that descriptors point to and the class loader
+directories of `catalina.properties` must lie outside the outputs and must not contain them; `--external-apps-dir` must
+not lie inside any of them, nor contain any of them but applications. All of this is checked before anything moves, in
+dry runs too. Two applications that would still deploy as one (`shop.war` and `shop/` in the same directory; `shop##2`
+is a version of its own) are an error: only the first one is migrated, and the context descriptor of the other is
+renamed to `*.xml.disabled`.
 
 A target CATALINA_HOME that serves a separate CATALINA_BASE (`--target-home` with `--source-base`), and a packaged one,
 is never written to: what would go there (jars and `setenv` scripts of the old CATALINA_HOME, the migration tool) goes
@@ -277,7 +292,7 @@ Exit codes: `0` done, `2` done with open errors, `1` failure, `64` usage error.
 | `--java-home JDK` | Java the new instance runs on (checks JVM options, used by `--verify`) |
 | `--layout auto\|tarball\|debian\|rpm\|windows\|docker` | override layout detection |
 | `--apps convert\|legacy\|copy\|skip` | how applications are handled (default `convert`) |
-| `--external-apps-dir DIR` | where the converted copies of applications outside the installation go (default `external-apps/` in the new CATALINA_BASE) |
+| `--external-apps-dir DIR` | where the converted copies of applications outside the installation go, outside every output and application (default `external-apps/` in the new CATALINA_BASE); several migrations may share it |
 | `--vendor-apps auto\|convert\|legacy\|copy\|skip` | how OpenText applications are handled (default `auto`: like the others, with a warning where OpenText does not support the result; `skip` leaves them out) |
 | `--no-vendor-checks` | do not recognize OpenText applications and libraries, nor run the OpenText checks |
 | `--profile tomcat\|ee\|servlet` | which `javax` packages to convert: Tomcat's specifications, all of Java EE, or only Servlet (`ee` is the default for source projects; `servlet` needs migration tool 1.0.9 or newer; the Maven build bundles 1.0.13) |
@@ -299,16 +314,21 @@ Exit codes: `0` done, `2` done with open errors, `1` failure, `64` usage error.
 Choose separate input and output paths. For directory copies, use a sibling directory or another location outside the
 input tree. For `migrate`, `--force` replaces a previous result, and only one: when migrate creates an output directory
 (or finds it empty), it writes a `.tomcat-upgrader` file there that names that very directory, and `--force` accepts no
-other evidence. A copy of an output, a directory that holds reports, a CATALINA_HOME that a migration used or any other
-non-empty directory is refused. The previous result is set aside in `.tomcat-upgrader-previous` while the new one is
-built, removed when the new one is complete, and put back if the run fails; a run that fails in a new output removes
-what it wrote there. Entries whose names start with a dot, such as `.git`, stay where they are: copying the new
-CATALINA_HOME does not overwrite them, nor bring the `.tomcat-upgrader` files of a migrated Tomcat used as
-`--target-home`. Dry runs apply the same checks to the output (that it is a directory or can become one, that it is
-empty or a previous result, that it stays apart from the inputs), so they fail where the commands would. For the other
-commands, `--force` writes into a non-empty output. An output that is reused must not contain a symbolic link that leads
-into an input, nor a hard link to an input file. A file or directory that the tool cannot read makes the command fail
-rather than leaving it out of a copy.
+other evidence (the markers of earlier builds that name the directory count too). A copy of an output, a directory that
+holds reports, a CATALINA_HOME that a migration used or any other non-empty directory is refused. The previous result is
+set aside in `.tomcat-upgrader-previous` while the new one is built, removed when the new one is complete, and put back
+if the run fails; a run that fails in a new output removes what it wrote there, and the directory itself when it created
+it. A run holds a lock on each output (`.tomcat-upgrader.lock`) from its start to that commit or rollback: a second
+migration of the same output stops at once instead of replacing it or being rolled back by the first, and none reads an
+output that another one is writing as its source or `--target-home`; a lock file left by a run that was killed holds
+nothing. Entries whose names start with a dot, such as `.git`, stay where they are: copying the new CATALINA_HOME does
+not overwrite them, nor bring the `.tomcat-upgrader` files of a migrated Tomcat used as `--target-home`. Dry runs apply
+the same checks to the output (that it is a directory or can become one, that it is empty or a previous result, that it
+stays apart from the inputs and from other outputs, that no migration is writing it), so they fail where the commands
+would. For the other commands, `--force` writes into a non-empty output. An output that is reused must not contain a
+symbolic link that leads into an input, nor a hard link to an input file. A file or directory that the tool cannot read
+makes the command fail rather than leaving it out of a copy. Locks may not work on network file systems: do not run two
+migrations of the same directories at once there.
 
 ## Testing
 
