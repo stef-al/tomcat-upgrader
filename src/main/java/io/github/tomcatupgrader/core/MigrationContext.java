@@ -51,7 +51,7 @@ public final class MigrationContext {
     public final java.util.Set<String> copiesInUse = new java.util.TreeSet<>();
     /** The copies that the previous result in the output used (--force), as its marker lists them. */
     public final java.util.Set<String> previousUses = new java.util.TreeSet<>();
-    /** The lock files of the directories this run changes (held) or reads (checked in passing). */
+    /** The lock files of the directories this run changes (or checks in a dry run). */
     private final java.util.Set<Path> locks = new java.util.HashSet<>();
     /** Whether this run installs the new CATALINA_HOME and may write to it; false for a shared or packaged home. */
     public boolean homeWritable;
@@ -90,16 +90,6 @@ public final class MigrationContext {
             io.github.tomcatupgrader.util.DirectoryLock l = io.github.tomcatupgrader.util.DirectoryLock.take(dir, name,
                     busy, created);
             replacements.onFinish(l::release);
-        }
-    }
-
-    /**
-     * Fails when another migration changes {@code dir}, which this run reads: it holds the lock {@code name} there.
-     */
-    public void checkNotLocked(Path dir, String name, String what) throws java.io.IOException {
-        if (lockFile(dir, name)) {
-            io.github.tomcatupgrader.util.DirectoryLock.probe(dir, name, "Another migration is changing " + dir
-                    + " (" + what + "): run them one after the other");
         }
     }
 

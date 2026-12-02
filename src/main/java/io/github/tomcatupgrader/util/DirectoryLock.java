@@ -13,8 +13,10 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * The lock that a migration holds on a directory it changes, from its start to its commit or rollback, so that two
@@ -32,6 +34,9 @@ public final class DirectoryLock {
     private static final Object MISSING = new Object();
     /** What an existing file is where the file system has no file keys (Windows). */
     private static final Object PRESENT = new Object();
+
+    // A second channel in this JVM would drop its POSIX lock when closed, even after a failed tryLock.
+    private static final Set<Path> held = new HashSet<>();
 
     private final Path file;
     private final List<Path> created;
@@ -67,8 +72,11 @@ public final class DirectoryLock {
      *        again when nothing else is there
      * @throws IOException with the message {@code busy} when another migration holds it
      */
-    public static DirectoryLock take(Path dir, String name, String busy, List<Path> created) throws IOException {
-        Path file = dir.resolve(name);
+    public static synchronized DirectoryLock take(Path dir, String name, String busy, List<Path> created) throws IOException {
+        Path file = dir.toRealPath().resolve(name);
+        if (held.contains(file)) {
+            throw new IOException(busy);
+        }
         boolean taken = false;
         try {
             for (int attempt = 0; attempt < 5; attempt++) {
@@ -96,6 +104,7 @@ public final class DirectoryLock {
                     if (opened != MISSING && Objects.equals(opened, key(file))) {
                         keep = true;
                         taken = true;
+                        held.add(file);
                         return new DirectoryLock(file, created, channel, lock);
                     }
                 } finally {
@@ -116,10 +125,13 @@ public final class DirectoryLock {
      * For a dry run: fails like {@link #take} when another migration holds the lock {@code name} of {@code dir}, and
      * holds nothing itself.
      */
-    public static void probe(Path dir, String name, String busy) throws IOException {
+    public static synchronized void probe(Path dir, String name, String busy) throws IOException {
         Path file = dir.resolve(name);
         if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
             return;
+        }
+        if (held.contains(dir.toRealPath().resolve(name))) {
+            throw new IOException(busy);
         }
         try (FileChannel channel = FileChannel.open(file, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
             FileLock lock;
@@ -142,13 +154,16 @@ public final class DirectoryLock {
      * the lock that nothing else is in (those of a run that failed).
      */
     public void release() throws IOException {
-        try {
-            Files.deleteIfExists(file);
-        } finally {
+        synchronized (DirectoryLock.class) {
             try {
-                lock.release();
+                Files.deleteIfExists(file);
             } finally {
-                channel.close();
+                held.remove(file);
+                try {
+                    lock.release();
+                } finally {
+                    channel.close();
+                }
             }
         }
         deleteIfEmpty(created);

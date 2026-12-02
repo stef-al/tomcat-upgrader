@@ -34,8 +34,11 @@ import io.github.tomcatupgrader.scripts.EnvScriptMigrator;
 import io.github.tomcatupgrader.scripts.ServiceMigrator;
 import io.github.tomcatupgrader.stock.Distribution;
 import io.github.tomcatupgrader.stock.TargetContents;
+import io.github.tomcatupgrader.util.DirectoryLock;
 import io.github.tomcatupgrader.util.FileUtil;
 import io.github.tomcatupgrader.util.Log;
+import io.github.tomcatupgrader.util.MarkerLock;
+import io.github.tomcatupgrader.util.Replacements;
 import io.github.tomcatupgrader.verify.SmokeTester;
 
 /** Upgrades an installed Tomcat instance: the {@code analyze} and {@code migrate} commands. */
@@ -63,6 +66,7 @@ public final class InstallUpgrader {
     /** The output directories this run fills, and those of them that hold a previous result to replace. */
     private final List<Path> owned = new ArrayList<>();
     private final List<Path> replaced = new ArrayList<>();
+    private final Set<Path> checkedInputs = new HashSet<>();
 
     public InstallUpgrader(Options o, Report report) {
         this.o = o;
@@ -90,9 +94,52 @@ public final class InstallUpgrader {
         return false;
     }
 
+    /** A packaged installation's conf, home and base may all live below one managed output. */
+    private void protectInput(Path path, String option) throws IOException {
+        if (path == null) {
+            return;
+        }
+        Path requested = path.toAbsolutePath().normalize();
+        Path real = FileUtil.real(requested);
+        protectAncestors(real, option);
+        if (!requested.equals(real)) {
+            // A replaceable output may hold the link itself, even when its target is elsewhere.
+            protectAncestors(requested, option);
+        }
+    }
+
+    private void protectAncestors(Path path, String option) throws IOException {
+        for (Path dir = path; dir != null && checkedInputs.add(dir); dir = dir.getParent()) {
+            String busy = "Another migration is changing " + dir + " (" + option + "): run them one after the other";
+            DirectoryLock.probe(dir, LOCK, busy);
+            Path marker = dir.resolve(MARKER);
+            if (Files.isRegularFile(marker, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                Replacements.Step release = MarkerLock.share(marker, busy);
+                try {
+                    // A writer may have taken its directory lock just before we pinned the marker.
+                    DirectoryLock.probe(dir, LOCK, busy);
+                    if (createdByMigrate(dir)) {
+                        ctx.replacements.onFinish(release);
+                        release = null;
+                    }
+                } finally {
+                    if (release != null) {
+                        release.run();
+                    }
+                }
+            }
+        }
+    }
+
     public void run() throws IOException {
+        protectInput(o.sourceHome, "--source");
+        protectInput(o.sourceBase, "--source-base");
+        protectInput(o.targetHome, "--target-home");
         TomcatInstallation src = InstallationDetector.detect(o.sourceHome, o.sourceBase, o.sourceVersion, o.layout);
         ctx.source = src;
+        for (Path input : inputs()) {
+            protectInput(input, "migration input");
+        }
         ctx.sourceVersion = src.version;
         Log.step("Source: Tomcat %s (%s layout), CATALINA_HOME=%s%s", src.version, src.layout, src.home,
                 src.separateBase() ? ", CATALINA_BASE=" + src.base : "");
@@ -104,8 +151,9 @@ public final class InstallUpgrader {
         Distribution dist = new Distribution(o.cacheDir, o.mirror, o.offline, o.allowUnverified);
         resolveTarget(dist);
         resolveJava();
-        // ${...} in server.xml resolve with catalina.properties: the output checks read the Hosts already
+        // Resolve Host and loader paths the same way during overlap checks and migration.
         ConfMigrator.loadProperties(ctx, src.conf);
+        collectSystemProperties();
         planOutput();
         report.meta("Target version", ctx.targetVersion + " (" + ctx.targetVersion.eeLevel() + ", Servlet "
                 + ctx.targetVersion.servletSpec() + ")");
@@ -131,7 +179,6 @@ public final class InstallUpgrader {
         }
 
         Log.step("Migrating scripts and JVM options");
-        collectSystemProperties();
         scripts();
         Log.step("Migrating configuration (%s)", src.conf);
         new ConfMigrator(ctx, pathMap).migrate(src.conf, stockHome == null ? null : stockHome.resolve("conf"),
@@ -353,12 +400,6 @@ public final class InstallUpgrader {
         }
         report.meta("New CATALINA_HOME", finalHome);
         report.meta("New CATALINA_BASE", finalBase);
-        // inputs that another migration is writing are not complete yet
-        ctx.checkNotLocked(src.base, LOCK, "--source");
-        ctx.checkNotLocked(src.home, LOCK, "--source");
-        if (o.targetHome != null) {
-            ctx.checkNotLocked(o.targetHome, LOCK, "--target-home");
-        }
         // what the migration reads besides the installation: nothing of it may lie where the run writes. All of it is
         // checked before anything moves, also in a dry run.
         List<WebappMigrator.SourceLocation> reads = whatTheMigrationReads();
@@ -445,12 +486,21 @@ public final class InstallUpgrader {
         List<WebappMigrator.SourceLocation> reads = new ArrayList<>();
         Path serverXml = src.conf.resolve("server.xml");
         if (Files.isRegularFile(serverXml)) {
-            reads.addAll(new WebappMigrator(ctx, src.base, src.conf, ctx.outBase, outConf, pathMap)
-                    .sourceLocations(FileUtil.read(serverXml)));
+            WebappMigrator webapps = new WebappMigrator(ctx, src.base, src.conf, ctx.outBase, outConf, pathMap);
+            List<WebappMigrator.HostInfo> hosts = webapps.readHosts(FileUtil.read(serverXml));
+            for (WebappMigrator.HostInfo host : hosts) {
+                // Both directories are read to discover deployments, and can themselves be in a managed output.
+                protectInput(host.srcAppBase, "appBase of Host " + host.name);
+                protectInput(host.srcXmlBase, "xmlBase of Host " + host.name);
+            }
+            reads.addAll(webapps.sourceLocations(hosts));
         }
         Path cp = src.conf.resolve("catalina.properties");
         if (Files.isRegularFile(cp)) {
             reads.addAll(LibMigrator.loaderLocations(ctx, FileUtil.read(cp)));
+        }
+        for (WebappMigrator.SourceLocation location : reads) {
+            protectInput(location.path, location.what);
         }
         return reads;
     }
@@ -565,12 +615,15 @@ public final class InstallUpgrader {
                         + s.what + ": give a directory of its own");
             }
         }
+        // An older release left lock files in shared stores. Reject a known wrong location before taking its lock.
         requireNotInside(dir, "--external-apps-dir " + dir);
     }
 
     /** The directory for copies of external applications: locked for the run, and no output nor leftover there. */
     private void checkExternalAppsContents(Path dir) throws IOException {
         ctx.lock(dir, ExternalCopies.LOCK, "--external-apps-dir");
+        checkOtherWriter(dir, LOCK);
+        requireNotInside(dir, "--external-apps-dir " + dir);
         if (Files.isDirectory(dir) && createdByMigrate(dir)) {
             throw new IOException("--external-apps-dir " + dir + " is the output of a migration (" + MARKER
                     + "): give a directory of its own");
@@ -579,7 +632,15 @@ public final class InstallUpgrader {
             throw new IOException(dir.resolve(PREVIOUS) + " holds what an interrupted migration was replacing: "
                     + "move it back into " + dir + ", or remove it, and run again");
         }
+        if (Files.isDirectory(dir)) {
+            requireNothingOfOthers(dir, "--external-apps-dir");
+        }
         FileUtil.requireNoLinksInto(dir, inputs());
+    }
+
+    /** A run may have claimed this directory before it has written its marker or manifest. */
+    private static void checkOtherWriter(Path dir, String lock) throws IOException {
+        DirectoryLock.probe(dir, lock, "Another migration is using " + dir + ": run them one after the other");
     }
 
     /**
@@ -588,6 +649,8 @@ public final class InstallUpgrader {
      */
     private static void requireNotInside(Path p, String label) throws IOException {
         for (Path a = FileUtil.real(p).getParent(); a != null; a = a.getParent()) {
+            checkOtherWriter(a, LOCK);
+            checkOtherWriter(a, ExternalCopies.LOCK);
             if (createdByMigrate(a)) {
                 throw new IOException(label + " is inside " + a + ", the output of another migration, which migrate "
                         + "--force replaces as a whole: choose a directory outside it");
@@ -603,18 +666,23 @@ public final class InstallUpgrader {
      * A previous result that --force replaces must not hold the output of another migration or a directory of copies
      * that migrations share (an earlier build allowed one there): replacing it would take them away.
      */
-    private static void requireNothingOfOthers(Path output) throws IOException {
+    private static void requireNothingOfOthers(Path output, String label) throws IOException {
         Path root = output.toRealPath();
         Files.walkFileTree(root, new java.nio.file.SimpleFileVisitor<Path>() {
             @Override
             public java.nio.file.FileVisitResult preVisitDirectory(Path dir,
                     java.nio.file.attribute.BasicFileAttributes attrs) throws IOException {
-                if (!dir.equals(root) && createdByMigrate(dir)) {
-                    throw new IOException("Output " + output + " holds " + dir + ", the output of another migration: "
+                if (dir.equals(root)) {
+                    return java.nio.file.FileVisitResult.CONTINUE;
+                }
+                checkOtherWriter(dir, LOCK);
+                checkOtherWriter(dir, ExternalCopies.LOCK);
+                if (createdByMigrate(dir)) {
+                    throw new IOException(label + " " + output + " holds " + dir + ", the output of another migration: "
                             + "move it out of " + output + " first");
                 }
-                if (!dir.equals(root) && ExternalCopies.managesCopies(dir)) {
-                    throw new IOException("Output " + output + " holds " + dir + ", a directory of copies of external "
+                if (ExternalCopies.managesCopies(dir)) {
+                    throw new IOException(label + " " + output + " holds " + dir + ", a directory of copies of external "
                             + "applications that migrations share: move it out of " + output + " first");
                 }
                 return java.nio.file.FileVisitResult.CONTINUE;
@@ -622,7 +690,7 @@ public final class InstallUpgrader {
 
             @Override
             public java.nio.file.FileVisitResult visitFileFailed(Path file, IOException exc) throws IOException {
-                throw new IOException("Cannot check the existing output " + output + ": " + exc.getMessage(), exc);
+                throw new IOException("Cannot check " + label + " " + output + ": " + exc.getMessage(), exc);
             }
         });
     }
@@ -718,6 +786,13 @@ public final class InstallUpgrader {
      */
     private void checkOutputContents(Path output, String what) throws IOException {
         ctx.lock(output, LOCK, what);
+        checkOtherWriter(output, ExternalCopies.LOCK);
+        requireNotInside(output, "Output " + output);
+        boolean managed = createdByMigrate(output);
+        if (managed) {
+            MarkerLock.requireNoReaders(output.resolve(MARKER), "Another migration is reading " + output + " (" + what
+                    + "): run them one after the other");
+        }
         if (Files.isDirectory(output) && ExternalCopies.isCopiesDirectory(output)) {
             throw new IOException("Output directory " + output + " holds copies of external applications ("
                     + ExternalCopies.MANIFEST + "), which other migrations may use: choose another directory");
@@ -728,12 +803,12 @@ public final class InstallUpgrader {
                 throw new IOException("Output directory " + output + " is not empty (use --force to replace a "
                         + "previous result of migrate)");
             }
-            if (!createdByMigrate(output)) {
+            if (!managed) {
                 throw new IOException("Output directory " + output + " is not empty, and nothing shows that "
                         + "migrate created it (" + MARKER + " naming this directory): empty it or choose another "
                         + "directory");
             }
-            requireNothingOfOthers(output);
+            requireNothingOfOthers(output, "Output");
             replaced.add(output);
         }
         owned.add(output);

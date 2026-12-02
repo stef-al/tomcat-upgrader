@@ -155,7 +155,8 @@ Copies of external applications go to `external-apps/` (or `--external-apps-dir`
 another one has the same name. A directory given with `--external-apps-dir` may serve several migrations, which take
 turns (a run holds a lock on it until it is done): a `.tomcat-upgrader-copies` file there names each copy with every
 CATALINA_BASE that uses it, the one it was made for and those that deploy it where it is (an installation whose
-descriptor points to a converted copy), and the marker of each output lists the copies it uses. A copy is replaced only
+descriptor or inline `<Host><Context docBase="…"/></Host>` points to a converted copy), and the marker of each output
+lists the copies it uses. A copy is replaced only
 for a CATALINA_BASE that alone uses it, and only with `--force`, set aside while the run lasts like the output, removed
 when the run succeeds and put back if it fails; a new release for one CATALINA_BASE goes elsewhere while another one
 still uses the copy. With `--force`, a CATALINA_BASE gives up the copies it no longer uses, also in directories it only
@@ -174,7 +175,8 @@ result that holds a directory of copies or another output, as earlier builds all
 legacy app bases and `xmlBase` directories of all Hosts, the applications that descriptors point to and the class loader
 directories of `catalina.properties` must lie outside the outputs and must not contain them; `--external-apps-dir` must
 not lie inside any of them, nor contain any of them but applications. All of this is checked before anything moves, in
-dry runs too. Two applications that would still deploy as one (`shop.war` and `shop/` in the same directory; `shop##2`
+dry runs too. The checks resolve properties from `catalina.properties` and `-D` options in `setenv`, and recognize local
+`file:` URLs in the class loaders. Two applications that would still deploy as one (`shop.war` and `shop/` in the same directory; `shop##2`
 is a version of its own) are an error: only the first one is migrated, and the context descriptor of the other is
 renamed to `*.xml.disabled`.
 
@@ -320,8 +322,10 @@ set aside in `.tomcat-upgrader-previous` while the new one is built, removed whe
 if the run fails; a run that fails in a new output removes what it wrote there, and the directory itself when it created
 it. A run holds a lock on each output (`.tomcat-upgrader.lock`) from its start to that commit or rollback: a second
 migration of the same output stops at once instead of replacing it or being rolled back by the first, and none reads an
-output that another one is writing as its source or `--target-home`; a lock file left by a run that was killed holds
-nothing. Entries whose names start with a dot, such as `.git`, stay where they are: copying the new CATALINA_HOME does
+output that another one is writing as its source or `--target-home`. Multiple migrations can read a managed input at
+the same time. Each holds a shared lock on its existing ownership marker until commit or rollback, including during
+analysis. A writer using this version checks for readers before replacing the output. Use the updated binary for all
+concurrent migrations. The operating system releases the locks when a process exits. Entries whose names start with a dot, such as `.git`, stay where they are: copying the new CATALINA_HOME does
 not overwrite them, nor bring the `.tomcat-upgrader` files of a migrated Tomcat used as `--target-home`. Dry runs apply
 the same checks to the output (that it is a directory or can become one, that it is empty or a previous result, that it
 stays apart from the inputs and from other outputs, that no migration is writing it), so they fail where the commands

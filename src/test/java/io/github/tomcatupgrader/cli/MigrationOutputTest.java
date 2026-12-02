@@ -21,6 +21,9 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
 import io.github.tomcatupgrader.apps.ExternalCopies;
+import io.github.tomcatupgrader.core.Options;
+import io.github.tomcatupgrader.core.Report;
+import io.github.tomcatupgrader.install.InstallUpgrader;
 import io.github.tomcatupgrader.util.FileUtil;
 
 import org.junit.jupiter.api.Test;
@@ -664,6 +667,10 @@ class MigrationOutputTest {
 
     /** A minimal class file that defines {@code name} (internal form), enough for the scanner to see the class. */
     private static byte[] classFile(String name) throws IOException {
+        return classFile(name, "java/lang/Object");
+    }
+
+    private static byte[] classFile(String name, String parent) throws IOException {
         java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
         java.io.DataOutputStream d = new java.io.DataOutputStream(bytes);
         d.writeInt(0xCAFEBABE);
@@ -675,7 +682,7 @@ class MigrationOutputTest {
         d.writeByte(7);
         d.writeShort(1);
         d.writeByte(1);
-        d.writeUTF("java/lang/Object");
+        d.writeUTF(parent);
         d.writeByte(7);
         d.writeShort(3);
         d.writeShort(0x21);
@@ -1009,8 +1016,9 @@ class MigrationOutputTest {
         assertFalse(Files.exists(output.resolve(".tomcat-upgrader.lock")));
     }
 
-    @Test
-    void aCopyThatAnotherInstallationDeploysStaysUntilNoneDoes() throws IOException {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aCopyThatAnotherInstallationDeploysStaysUntilNoneDoes(boolean inline) throws IOException {
         Path target = fakeTomcat("tomcat11", "11.0.29");
         Path app = write("ext/invoice/index.jsp", JAVAX_JSP + "release 1").getParent();
         // installation A converts its external application into a directory of copies
@@ -1027,12 +1035,15 @@ class MigrationOutputTest {
         // installation B deploys that copy where it is: B is recorded as one that uses it
         Path homeB = write("b9/conf/server.xml", SERVER_XML).getParent().getParent();
         write("b9/bin/catalina.sh", "");
-        Path descriptorB = write("b9/conf/Catalina/localhost/invoice.xml", "<Context docBase=\"" + copy + "\"/>");
+        String context = "<Context path=\"/invoice\" docBase=\"" + copy + "\"/>";
+        Path configB = inline ? write("b9/conf/server.xml", SERVER_XML.replace("appBase=\"webapps\"/>",
+                "appBase=\"webapps\">" + context + "</Host>"))
+                : write("b9/conf/Catalina/localhost/invoice.xml", context);
         Path outB = temp.resolve("b11");
         String[] b = {"--source", homeB.toString(), "--source-version", "9.0.85", "--target-home", target.toString(),
             "--output", outB.toString(), "--force"};
         assertEquals(0, run(with("migrate", b)));
-        assertTrue(Files.readString(outB.resolve("conf/Catalina/localhost/invoice.xml")).contains(copy.toString()));
+        assertTrue(Files.readString(outB.resolve(homeB.relativize(configB))).contains(copy.toString()));
         assertTrue(Files.readString(outB.resolve(".tomcat-upgrader")).contains("uses: " + copy.toRealPath()));
         assertTrue(Files.readString(external.resolve(".tomcat-upgrader-copies"))
                 .contains("copy: invoice  for: " + outB.toRealPath()));
@@ -1068,7 +1079,11 @@ class MigrationOutputTest {
 
         // B no longer deploys it either: B was the last one, its forced run removes the copy (after a failed one that
         // leaves everything as it was)
-        Files.delete(descriptorB);
+        if (inline) {
+            Files.writeString(configB, SERVER_XML);
+        } else {
+            Files.delete(configB);
+        }
         List<String> copies = snapshot(external);
         Path blocked = write("blocked", "a file where the report directory would go");
         assertEquals(1, migrateReportingTo(blocked.resolve("report"), b));
@@ -1227,6 +1242,160 @@ class MigrationOutputTest {
         assertEquals(1, run(with("analyze", a)));
         assertEquals(1, run(with("migrate", a)));
         assertEquals(before, snapshot(outA));
+    }
+
+    @Test
+    void aStoreCannotBeCreatedAroundAnotherInstallationsOutput() throws IOException {
+        Path home = write("tomcat9/conf/server.xml", SERVER_XML).getParent().getParent();
+        write("tomcat9/bin/catalina.sh", "");
+        Path target = fakeTomcat("tomcat11", "11.0.29");
+        Path managed = temp.resolve("stores/team/result");
+        String[] source = {"--source", home.toString(), "--source-version", "9.0.85", "--target-home",
+            target.toString()};
+        assertEquals(0, run(plus(with("migrate", source), "--output", managed.toString())));
+        Path legacyStore = Files.createDirectories(managed.resolve("external-apps"));
+        Files.createFile(legacyStore.resolve(ExternalCopies.LOCK));
+        List<String> before = snapshot(temp.resolve("stores"));
+        Path output = temp.resolve("another");
+        for (String command : List.of("analyze", "migrate")) {
+            assertEquals(1, run(plus(with(command, source), "--output", output.toString(), "--external-apps-dir",
+                    temp.resolve("stores").toString())));
+            assertEquals(1, run(plus(with(command, source), "--output", output.toString(), "--external-apps-dir",
+                    legacyStore.toString())));
+            assertFalse(Files.exists(output));
+            assertEquals(before, snapshot(temp.resolve("stores")));
+        }
+    }
+
+    @Test
+    void aStoreAndAnOutputCannotClaimTheSameTreeBeforeEitherHasAMarker() throws IOException {
+        Path home = write("tomcat9/conf/server.xml", SERVER_XML).getParent().getParent();
+        write("tomcat9/bin/catalina.sh", "");
+        Path target = fakeTomcat("tomcat11", "11.0.29");
+        Path store = temp.resolve("copies");
+        Path nested = Files.createDirectories(store.resolve("in-progress"));
+        String[] source = {"--source", home.toString(), "--source-version", "9.0.85", "--target-home", target.toString()};
+        io.github.tomcatupgrader.util.DirectoryLock writer = io.github.tomcatupgrader.util.DirectoryLock.take(
+                nested, InstallUpgrader.LOCK, "busy", List.of());
+        try {
+            for (Path candidate : List.of(store, nested, nested.resolve("child"))) {
+                Path other = temp.resolve("other");
+                assertEquals(1, run(plus(with("migrate", source), "--external-apps-dir", candidate.toString(),
+                        "--output", other.toString())));
+                assertFalse(Files.exists(other));
+            }
+            assertFalse(Files.exists(nested.resolve("child")));
+        } finally {
+            writer.release();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"setenv", "file-url", "file-jar", "file-localhost", "inline", "loader-parent"})
+    void configuredInputsAreProtectedBeforeReplacement(String kind) throws IOException {
+        Path home = write("tomcat9/conf/server.xml", SERVER_XML).getParent().getParent();
+        write("tomcat9/bin/catalina.sh", "");
+        Path target = fakeTomcat("tomcat11", "11.0.29");
+        Path output = temp.resolve(kind.startsWith("file-") ? "space in result" : "result");
+        String[] options = {"--source", home.toString(), "--source-version", "9.0.85", "--target-home",
+            target.toString(), "--output", output.toString(), "--force"};
+        assertEquals(0, run(with("migrate", options)));
+        if (kind.equals("setenv")) {
+            write("tomcat9/bin/setenv.sh", "CATALINA_OPTS=\"$CATALINA_OPTS -Ddeploy.dir=" + output
+                    + "/webapps\"\n");
+            write("tomcat9/conf/server.xml", SERVER_XML.replace("appBase=\"webapps\"", "appBase=\"${deploy.dir}\""));
+        } else if (kind.equals("inline")) {
+            write("tomcat9/conf/server.xml", SERVER_XML.replace("appBase=\"webapps\"/>",
+                    "appBase=\"webapps\"><Context path=\"/shop\" docBase=\"" + output.resolve("webapps/ROOT")
+                            + "\"/></Host>"));
+        } else {
+            String entry = output.resolve("lib").toUri().toASCIIString().replaceFirst("/$", "") + "/*.jar";
+            if (kind.equals("file-jar")) {
+                entry = output.resolve("lib/catalina.jar").toUri().toASCIIString();
+            } else if (kind.equals("file-localhost")) {
+                entry = entry.replaceFirst("^file:/+", "file://localhost/");
+            } else if (kind.equals("loader-parent")) {
+                entry = "${catalina.base}/../result/lib/*.jar";
+            }
+            write("tomcat9/conf/catalina.properties", "shared.loader=\"" + entry + "\"\n");
+        }
+        List<String> before = snapshot(output);
+        for (String command : List.of("analyze", "migrate")) {
+            assertEquals(64, run(with(command, options)));
+            assertEquals(before, snapshot(output));
+        }
+    }
+
+    @Test
+    void localFileLoaderUrlsAreScannedForJavaxClasses() throws IOException {
+        Path home = write("tomcat9/conf/server.xml", SERVER_XML).getParent().getParent();
+        write("tomcat9/bin/catalina.sh", "");
+        Path target = fakeTomcat("tomcat11", "11.0.29");
+        Path jar = Files.createDirectories(temp.resolve("shared jars")).resolve("legacy.jar");
+        try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(jar))) {
+            zip.putNextEntry(new ZipEntry("sample/LegacyServlet.class"));
+            zip.write(classFile("sample/LegacyServlet", "javax/servlet/http/HttpServlet"));
+            zip.closeEntry();
+        }
+        write("tomcat9/conf/catalina.properties", "server.loader=" + jar.toUri().toASCIIString() + "\n");
+        assertEquals(2, run("analyze", "--source", home.toString(), "--source-version", "9.0.85",
+                "--target-home", target.toString()));
+        assertTrue(findings().stream().anyMatch(f -> f.startsWith("L304 ERROR")), findings().toString());
+        assertTrue(Files.readString(temp.resolve("report/migration-report.md")).contains("javax-based jars [legacy.jar]"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void managedInputsStayPinnedUntilTheLastReaderFinishes(boolean loader) throws Exception {
+        Path home = write("tomcat9/conf/server.xml", SERVER_XML).getParent().getParent();
+        write("tomcat9/bin/catalina.sh", "");
+        Path target = fakeTomcat("tomcat10", "10.1.34");
+        Path managed = temp.resolve("managed");
+        String[] writer = {"--source", home.toString(), "--source-version", "9.0.85", "--target-home",
+            target.toString(), "--output", managed.toString(), "--force", "--offline", "--no-jvm-probe"};
+        assertEquals(0, run(with("migrate", writer)));
+        List<String> before = snapshot(managed);
+        Options asSource = Main.parse(new String[] {"migrate", "--source", managed.resolve("conf").toString(),
+            "--target-home", fakeTomcat("tomcat11", "11.0.29").toString(), "--output", temp.resolve("next").toString(),
+            "--offline", "--no-jvm-probe"});
+        Path other = write("other9/conf/server.xml", SERVER_XML).getParent().getParent();
+        write("other9/bin/catalina.sh", "");
+        if (loader) {
+            write("other9/conf/catalina.properties", "server.loader=" + managed.resolve("lib/catalina.jar").toUri());
+        }
+        Options preview = Main.parse(new String[] {"analyze", "--source", other.toString(), "--source-version",
+            "9.0.85", "--target-home", (loader ? target : managed).toString(), "--offline", "--no-jvm-probe"});
+        preview.dryRun = true;
+        InstallUpgrader first = new InstallUpgrader(asSource, new Report("migrate"));
+        InstallUpgrader second = new InstallUpgrader(preview, new Report("analyze", true));
+        try {
+            first.run();
+            second.run();
+            assertEquals(1, run(with("analyze", writer)));
+            first.rollback();
+            // The other reader still holds its OS lock even after this JVM reopens the marker to check ownership.
+            assertTrue(InstallUpgrader.createdByMigrate(managed));
+            Path log = temp.resolve("writer.log");
+            Path classes = Paths.get(Main.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+            Path dependency = Paths.get(org.apache.tomcat.jakartaee.Migration.class.getProtectionDomain()
+                    .getCodeSource().getLocation().toURI());
+            String[] launch = {Paths.get(System.getProperty("java.home"), "bin", "java").toString(), "-cp",
+                classes + java.io.File.pathSeparator + dependency, Main.class.getName(), "migrate"};
+            Process process = new ProcessBuilder(plus(plus(launch, writer), "--report-dir", temp.resolve("other-report")
+                    .toString())).redirectErrorStream(true).redirectOutput(log.toFile()).start();
+            try {
+                assertTrue(process.waitFor(30, java.util.concurrent.TimeUnit.SECONDS));
+                assertEquals(1, process.exitValue(), Files.readString(log));
+                assertTrue(Files.readString(log).contains("Another migration is reading"), Files.readString(log));
+            } finally {
+                process.destroyForcibly();
+            }
+        } finally {
+            first.rollback();
+            second.commit();
+        }
+        assertEquals(before, snapshot(managed));
+        assertEquals(0, run(with("migrate", writer)));
     }
 
     @Test

@@ -52,6 +52,8 @@ public final class WebappMigrator {
         public Path srcLegacyAppBase;
         public Path outLegacyAppBase;
         public Path srcXmlBase;
+        /** Applications deployed directly by Context elements in server.xml. */
+        final Map<String, Path> inlineDocBases = new LinkedHashMap<>();
         /** The xmlBase of the old Host, when it had one. */
         String xmlBase;
         /** Where the context descriptors of the new Host are. */
@@ -88,6 +90,8 @@ public final class WebappMigrator {
     private final Path outBase;
     private final Path outConf;
     private final Map<Path, Map<String, String>> pendingXmlPatches = new LinkedHashMap<>();
+    /** Relative inline docBases to rebase, identified by engine, host and original attribute value. */
+    private final Map<List<String>, Map<String, Path>> inlinePatches = new LinkedHashMap<>();
     /** Where applications were written, and from where: two different ones must not share a destination. */
     private final Map<Path, Path> destinations = new java.util.HashMap<>();
     /** Migrates context descriptors that lie outside conf/&lt;engine&gt;/&lt;host&gt;. */
@@ -112,7 +116,7 @@ public final class WebappMigrator {
     // ------------------------------------------------------------------ inventory
 
     /** The Hosts of server.xml with their directories, as the old installation has them: nothing is reported yet. */
-    private List<HostInfo> readHosts(String serverXml) {
+    public List<HostInfo> readHosts(String serverXml) {
         List<HostInfo> out = new ArrayList<>();
         XmlDocument d = XmlDocument.parse(serverXml);
         for (XmlElement engine : d.root().descendants("Engine")) {
@@ -124,6 +128,12 @@ public final class WebappMigrator {
                 Path ab = Paths.get(hi.appBase);
                 hi.srcAppBase = ab.isAbsolute() ? ab : srcBase.resolve(hi.appBase).normalize();
                 hi.outAppBase = outside(ab) ? null : outBase.resolve(hi.appBase).normalize();
+                for (XmlElement context : h.children("Context")) {
+                    String docBase = context.attr("docBase");
+                    if (docBase != null && !docBase.isBlank()) {
+                        hi.inlineDocBases.put(docBase, resolveDocBase(hi, Paths.get(ctx.resolve(docBase))));
+                    }
+                }
                 String xmlBase = h.attr("xmlBase");
                 if (xmlBase == null) {
                     hi.srcXmlBase = srcConf.resolve(hi.engine).resolve(hi.name);
@@ -148,6 +158,13 @@ public final class WebappMigrator {
         return out;
     }
 
+    private Path resolveDocBase(HostInfo host, Path docBase) {
+        if (docBase.isAbsolute() && ctx.source != null && !ctx.source.root.equals(Paths.get("/"))) {
+            return ctx.source.root.resolve(docBase.getRoot().relativize(docBase)).normalize();
+        }
+        return host.srcAppBase.resolve(docBase).normalize();
+    }
+
     /** A place of the old installation that the migration reads, and that the new configuration may keep using. */
     public static final class SourceLocation {
         public final Path path;
@@ -168,13 +185,21 @@ public final class WebappMigrator {
      * all Hosts, and the applications outside them that context descriptors point to. Nothing is reported or written.
      */
     public List<SourceLocation> sourceLocations(String serverXml) throws IOException {
+        return sourceLocations(readHosts(serverXml));
+    }
+
+    /** Inventory deployments once the caller has protected the directories from which they are discovered. */
+    public List<SourceLocation> sourceLocations(List<HostInfo> hosts) throws IOException {
         List<SourceLocation> out = new ArrayList<>();
-        for (HostInfo h : readHosts(serverXml)) {
+        for (HostInfo h : hosts) {
             String host = "Host " + h.name + " (Engine " + h.engine + ")";
             out.add(new SourceLocation(h.srcAppBase, "the appBase of " + host, false));
             out.add(new SourceLocation(h.srcLegacyAppBase, "the legacyAppBase of " + host, false));
             if (h.xmlBase != null) {
                 out.add(new SourceLocation(h.srcXmlBase, "the xmlBase of " + host, false));
+            }
+            for (Path docBase : h.inlineDocBases.values()) {
+                out.add(new SourceLocation(docBase, "the inline Context docBase of " + host, true));
             }
             for (AppEntry a : apps(h)) {
                 if (a.external && !a.packaged) {
@@ -418,7 +443,7 @@ public final class WebappMigrator {
                     continue;
                 }
                 Path db = Paths.get(ctx.resolve(docBase));
-                Path resolved = db.isAbsolute() ? db : h.srcAppBase.resolve(db.toString());
+                Path resolved = resolveDocBase(h, db);
                 boolean packaged = false;
                 if (db.isAbsolute() && ctx.source != null) {
                     String dbs = db.toString().replace('\\', '/');
@@ -426,9 +451,6 @@ public final class WebappMigrator {
                     packaged = (ctx.source.layout == io.github.tomcatupgrader.discovery.TomcatInstallation.Layout.DEBIAN
                             || ctx.source.layout == io.github.tomcatupgrader.discovery.TomcatInstallation.Layout.RPM)
                             && dbs.matches("/usr/share/tomcat\\d*(-admin|-docs|-examples|/webapps)/.*");
-                    if (!ctx.source.root.equals(Paths.get("/"))) {
-                        resolved = ctx.source.root.resolve(dbs.substring(1));
-                    }
                 }
                 boolean inside = resolved.toAbsolutePath().normalize().startsWith(h.srcAppBase.toAbsolutePath().normalize());
                 AppEntry a = byName.get(name);
@@ -483,18 +505,13 @@ public final class WebappMigrator {
         // is written, replaced or removed
         Map<HostInfo, List<AppEntry>> appsOf = new LinkedHashMap<>();
         for (HostInfo h : hosts) {
+            retainInlineContexts(h);
             appsOf.put(h, apps(h));
             for (AppEntry a : appsOf.get(h)) {
                 // the sources of applications are never written over or removed (the old installation and maybe the
                 // new one keep using them); where they lie is checked before the output is touched
                 if (a.external && !a.packaged) {
-                    if (externals != null) {
-                        externals.use(a.src);
-                    }
-                    Path copies = ExternalCopies.directoryOf(a.src);
-                    if (copies != null) {
-                        copiesAt(copies, false).use(a.src);
-                    }
+                    protectApplication(a.src);
                 }
             }
         }
@@ -880,6 +897,43 @@ public final class WebappMigrator {
         return dest;
     }
 
+    /** Keep static Context deployments in place when the Host moves to a different appBase. */
+    private void retainInlineContexts(HostInfo h) throws IOException {
+        for (Map.Entry<String, Path> declaration : h.inlineDocBases.entrySet()) {
+            Path docBase = declaration.getValue();
+            ExternalCopies copies = protectApplication(docBase);
+            if (copies != null) {
+                copies.deploys(docBase);
+            }
+            Path configured = Paths.get(ctx.resolve(declaration.getKey()));
+            if (!configured.isAbsolute() && !docBase.startsWith(h.srcAppBase.normalize())
+                    && !h.outAppBase.resolve(configured).normalize().equals(docBase)) {
+                // Absolute inside a package image must be expressed relative to that image's root at runtime.
+                Path root = ctx.source.root;
+                Path deployed = docBase.startsWith(root) ? root.getRoot().resolve(root.relativize(docBase)) : docBase;
+                inlinePatches.computeIfAbsent(List.of(h.engine, h.name), k -> new LinkedHashMap<>())
+                        .put(declaration.getKey(), deployed);
+                ctx.add(Rules.APP_EXTERNAL.finding(Severity.INFO).file("conf/server.xml").fixed(true)
+                        .message("Inline Context of Host " + h.name + " uses external docBase " + deployed
+                                + " after the appBase moves").build());
+            }
+        }
+    }
+
+    /** Keep the source in place while other applications are written or retired. */
+    private ExternalCopies protectApplication(Path path) throws IOException {
+        if (externals != null) {
+            externals.use(path);
+        }
+        Path store = ExternalCopies.directoryOf(path);
+        if (store == null) {
+            return null;
+        }
+        ExternalCopies copies = copiesAt(store, false);
+        copies.use(path);
+        return copies;
+    }
+
     /** The copies in {@code dir}, a directory of copies: where the copies of this run go, or one it deploys from. */
     private ExternalCopies copiesAt(Path dir, boolean destination) throws IOException {
         Path key = FileUtil.real(dir);
@@ -1152,6 +1206,10 @@ public final class WebappMigrator {
         if (ctx.options.dryRun) {
             return;
         }
+        Path server = outConf.resolve("server.xml");
+        if (!inlinePatches.isEmpty()) {
+            pendingXmlPatches.computeIfAbsent(server, k -> new LinkedHashMap<>());
+        }
         for (Map.Entry<Path, Map<String, String>> f : pendingXmlPatches.entrySet()) {
             if (!Files.isRegularFile(f.getKey())) {
                 continue;
@@ -1164,6 +1222,23 @@ public final class WebappMigrator {
                 for (XmlElement e : d.allElements()) {
                     if (selects(e, path)) {
                         d.setAttr(e, attr, p.getValue());
+                    }
+                }
+            }
+            if (f.getKey().equals(server) && !inlinePatches.isEmpty()) {
+                for (XmlElement engine : d.root().descendants("Engine")) {
+                    for (XmlElement host : engine.children("Host")) {
+                        Map<String, Path> patches = inlinePatches.get(List.of(engine.attr("name", "Catalina"),
+                                host.attr("name", "localhost")));
+                        if (patches == null) {
+                            continue;
+                        }
+                        for (XmlElement context : host.children("Context")) {
+                            Path updated = patches.get(context.attr("docBase"));
+                            if (updated != null) {
+                                d.setAttr(context, "docBase", updated.toString());
+                            }
+                        }
                     }
                 }
             }

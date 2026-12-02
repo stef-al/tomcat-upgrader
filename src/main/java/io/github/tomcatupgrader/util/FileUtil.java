@@ -52,7 +52,7 @@ public final class FileUtil {
     }
 
     public static Text readText(Path p) throws IOException {
-        byte[] b = Files.readAllBytes(p);
+        byte[] b = readBytes(p);
         boolean bom = b.length >= 3 && (b[0] & 0xff) == 0xEF && (b[1] & 0xff) == 0xBB && (b[2] & 0xff) == 0xBF;
         int off = bom ? 3 : 0;
         if (b.length >= 2 && (b[0] & 0xff) == 0xFF && (b[1] & 0xff) == 0xFE) {
@@ -67,6 +67,10 @@ public final class FileUtil {
             return new Text(new String(b, off, b.length - off, StandardCharsets.ISO_8859_1), StandardCharsets.ISO_8859_1,
                     false);
         }
+    }
+
+    static byte[] readBytes(Path p) throws IOException {
+        return UPGRADER_METADATA.equals(fileName(p)) ? MarkerLock.read(p) : Files.readAllBytes(p);
     }
 
     public static String read(Path p) throws IOException {
