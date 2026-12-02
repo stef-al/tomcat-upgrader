@@ -615,6 +615,8 @@ public final class InstallUpgrader {
                         + s.what + ": give a directory of its own");
             }
         }
+        // An older release left lock files in shared stores. Reject a known wrong location before taking its lock.
+        requireNotInside(dir, "--external-apps-dir " + dir);
     }
 
     /** The directory for copies of external applications: locked for the run, and no output nor leftover there. */
@@ -775,6 +777,7 @@ public final class InstallUpgrader {
         for (WebappMigrator.SourceLocation s : reads) {
             requireApart(output, s);
         }
+        requireNotInside(output, "Output " + output);
     }
 
     /**

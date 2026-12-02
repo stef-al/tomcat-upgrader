@@ -1253,11 +1253,15 @@ class MigrationOutputTest {
         String[] source = {"--source", home.toString(), "--source-version", "9.0.85", "--target-home",
             target.toString()};
         assertEquals(0, run(plus(with("migrate", source), "--output", managed.toString())));
+        Path legacyStore = Files.createDirectories(managed.resolve("external-apps"));
+        Files.createFile(legacyStore.resolve(ExternalCopies.LOCK));
         List<String> before = snapshot(temp.resolve("stores"));
         Path output = temp.resolve("another");
         for (String command : List.of("analyze", "migrate")) {
             assertEquals(1, run(plus(with(command, source), "--output", output.toString(), "--external-apps-dir",
                     temp.resolve("stores").toString())));
+            assertEquals(1, run(plus(with(command, source), "--output", output.toString(), "--external-apps-dir",
+                    legacyStore.toString())));
             assertFalse(Files.exists(output));
             assertEquals(before, snapshot(temp.resolve("stores")));
         }
