@@ -42,6 +42,8 @@ public final class MigrationContext {
     /** Output CATALINA_HOME and CATALINA_BASE. Equal unless the source used a separate base. */
     public Path outHome;
     public Path outBase;
+    /** The output directories that the run fills (and that --force may replace), once checked. */
+    public final List<Path> outputDirs = new ArrayList<>();
     /** Whether this run installs the new CATALINA_HOME and may write to it; false for a shared or packaged home. */
     public boolean homeWritable;
     /** In a dry run: the files of the target distribution that the migration would install as CATALINA_HOME. */

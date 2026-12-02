@@ -319,6 +319,20 @@ public final class WebappMigrator {
         return false;
     }
 
+    /**
+     * An application outside the installation must not lie in the output: --force replaces what the output holds,
+     * and the new configuration would point to what is gone.
+     */
+    private void requireOutsideTheOutput(AppEntry a) {
+        Path src = a.src.toAbsolutePath().normalize();
+        for (Path out : ctx.outputDirs) {
+            if (src.startsWith(out.toAbsolutePath().normalize())) {
+                throw new IllegalArgumentException(descriptorLabel(a.descriptor) + " points to " + a.src
+                        + ", which is in the output " + out + ": move the application out of it first");
+            }
+        }
+    }
+
     /** Whether {@code dest} can take the copy of {@code src}: free in this run, and not someone else's on disk. */
     private boolean usable(Path dest, Path src) {
         return free(dest, src) && (externals == null || externals.usable(dest));
@@ -433,11 +447,25 @@ public final class WebappMigrator {
                 descriptors.migrateDescriptors(h.srcXmlBase, h.outXmlBase, shown(h.srcXmlBase));
             }
         }
+        // the applications of all Hosts first: what the new configuration keeps using is known before anything
+        // is written, replaced or removed
+        Map<HostInfo, List<AppEntry>> appsOf = new LinkedHashMap<>();
+        for (HostInfo h : hosts) {
+            appsOf.put(h, apps(h));
+            for (AppEntry a : appsOf.get(h)) {
+                if (a.external && !a.packaged) {
+                    requireOutsideTheOutput(a);
+                    if (externals != null) {
+                        externals.use(a.src);
+                    }
+                }
+            }
+        }
         boolean legacyUsed = false;
         for (HostInfo h : hosts) {
             Set<String> present = new LinkedHashSet<>();
             Map<String, Path> staged = staged(h);
-            for (AppEntry a : apps(h)) {
+            for (AppEntry a : appsOf.get(h)) {
                 present.add(a.name);
                 Path original = a.external ? null : staged.get(FileUtil.fileName(a.src));
                 if (a.packaged) {

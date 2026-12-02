@@ -608,6 +608,24 @@ if want opentext; then
     check "--external-apps-dir: its copy goes elsewhere" has "$O-ext2/conf/Catalina/localhost/otdsws.xml" \
         "$E/Catalina-localhost/$CURRENT-otdsws"
     check "--external-apps-dir: the first copy stays" test "$(tree_sum "$E/$CURRENT-otdsws")" = "$FIRST"
+    # the installation now uses that jakarta copy itself: kept in place, and still served after a forced rerun
+    sed -i "s|docBase=\"[^\"]*\"|docBase=\"$E/$CURRENT-otdsws\"|" "$X/conf/Catalina/localhost/otdsws.xml"
+    tcu migrate --source "$X" --output "$O-ext" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" \
+        --external-apps-dir "$E" --force --verify --probe /otdsws/health
+    check "--external-apps-dir: rerun with the copy in use succeeded" rc_is 0
+    check "--external-apps-dir: the copy in use stays" test "$(tree_sum "$E/$CURRENT-otdsws")" = "$FIRST"
+    check "--external-apps-dir: the descriptor keeps pointing to it" has \
+        "$O-ext/conf/Catalina/localhost/otdsws.xml" "$E/$CURRENT-otdsws"
+    check "--external-apps-dir: OTDS still answers" has "$O-ext/upgrade-report/migration-report.md" \
+        "GET /otdsws/health -> HTTP 200"
+    tcu migrate --dry-run --source "$S" --output "$E" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" --force
+    check "the directory of copies is no output (dry run)" rc_is 1
+    tcu migrate --source "$S" --output "$E" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" --force
+    check "the directory of copies is no output" rc_is 1
+    check "the directory of copies is untouched" test "$(tree_sum "$E/$CURRENT-otdsws")" = "$FIRST"
+    tcu analyze --source "$S" --target-home "$TC11_HOME" --java-home "$TARGET_JAVA" \
+        --external-apps-dir "$OUT/$CURRENT-blocked"
+    check "a file as --external-apps-dir fails a dry run without --output" rc_is 1
     tcu migrate --dry-run --source "$S" --output "$OUT/$CURRENT-blocked" --target-home "$TC11_HOME" \
         --java-home "$TARGET_JAVA"
     check "a dry run into a file fails like the migration" rc_is 1

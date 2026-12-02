@@ -299,9 +299,6 @@ public final class InstallUpgrader {
         boolean checkOutput = !o.dryRun || o.output != null;
         if (checkOutput) {
             checkOutputDirectory(outRoot);
-            if (o.externalAppsDir != null) {
-                checkOutputLocation(o.externalAppsDir);
-            }
         }
         String major = String.valueOf(ctx.targetVersion.major());
         switch (src.layout) {
@@ -352,6 +349,11 @@ public final class InstallUpgrader {
         }
         report.meta("New CATALINA_HOME", finalHome);
         report.meta("New CATALINA_BASE", finalBase);
+        // a directory given for external applications is checked on its own, also in a dry run without --output
+        if (o.externalAppsDir != null) {
+            checkExternalAppsDir(o.externalAppsDir);
+        }
+        ctx.outputDirs.addAll(owned);
         if (!o.dryRun) {
             // --force: the previous result is set aside, not written over, so that nothing of it stays behind; it is
             // removed when the new result is complete (commit) and put back if the run fails (rollback)
@@ -359,10 +361,28 @@ public final class InstallUpgrader {
                 setAside(p);
             }
             for (Path p : owned) {
+                if (!replaced.contains(p)) {
+                    // a new output: a failed run leaves the directory as it found it (absent, or with its dot entries)
+                    boolean existed = Files.isDirectory(p);
+                    Set<String> kept = new HashSet<>();
+                    for (Path e : existed ? FileUtil.list(p) : List.<Path>of()) {
+                        kept.add(FileUtil.fileName(e));
+                    }
+                    ctx.replacements.onRollback(() -> {
+                        if (!existed) {
+                            FileUtil.deleteTree(p);
+                        } else {
+                            for (Path e : FileUtil.list(p)) {
+                                if (!kept.contains(FileUtil.fileName(e))) {
+                                    FileUtil.deleteTree(e);
+                                }
+                            }
+                        }
+                    });
+                }
                 Files.createDirectories(p);
-                FileUtil.write(p.resolve(MARKER), "tomcat-upgrader created this directory as the output of migrate. "
-                        + "migrate --force replaces what it holds,\nexcept the entries whose names start with a dot, as "
-                        + "long as this file names the directory:\ndirectory: " + p.toRealPath() + "\n");
+                FileUtil.write(p.resolve(MARKER), OUTPUT_HEADER + "\nexcept the entries whose names start with a "
+                        + "dot, as long as this file names the directory:\ndirectory: " + p.toRealPath() + "\n");
             }
         }
     }
@@ -376,8 +396,32 @@ public final class InstallUpgrader {
         if (!Files.isRegularFile(marker, java.nio.file.LinkOption.NOFOLLOW_LINKS) || Files.size(marker) > 65536) {
             return false;
         }
-        String expected = "directory: " + dir.toRealPath();
-        return FileUtil.read(marker).lines().anyMatch(expected::equals);
+        // the marker of an output, not the manifest of a directory of copies, and naming this very directory
+        List<String> lines = FileUtil.read(marker).lines().collect(java.util.stream.Collectors.toList());
+        return !lines.isEmpty() && lines.get(0).equals(OUTPUT_HEADER) && lines.contains("directory: " + dir.toRealPath());
+    }
+
+    /** The first line of the marker of an output. */
+    private static final String OUTPUT_HEADER = "tomcat-upgrader created this directory as the output of migrate. "
+            + "migrate --force replaces what it holds,";
+
+    /**
+     * The directory for copies of external applications: what any location of the output must be (a directory, apart
+     * from the inputs, without leftovers of an interrupted run), but neither an output itself nor one of another run.
+     */
+    private void checkExternalAppsDir(Path dir) throws IOException {
+        checkOutputLocation(dir);
+        Path n = dir.toAbsolutePath().normalize();
+        for (Path out : owned) {
+            if (n.equals(out.toAbsolutePath().normalize())) {
+                throw new IllegalArgumentException("--external-apps-dir " + dir + " is the output itself: give a "
+                        + "directory of its own, or none for external-apps/ in the output");
+            }
+        }
+        if (Files.isDirectory(dir) && createdByMigrate(dir)) {
+            throw new IOException("--external-apps-dir " + dir + " is the output of a migration (" + MARKER
+                    + "): give a directory of its own");
+        }
     }
 
     /**
@@ -454,6 +498,11 @@ public final class InstallUpgrader {
             FileUtil.requireSeparatePaths(in, output);
         }
         if (empty) {
+            if (Files.isDirectory(output) && io.github.tomcatupgrader.apps.ExternalCopies.isCopiesDirectory(output)) {
+                throw new IOException("Output directory " + output + " holds copies of external applications ("
+                        + io.github.tomcatupgrader.apps.ExternalCopies.MANIFEST + "), which other migrations may "
+                        + "use: choose another directory");
+            }
             if (Files.isDirectory(output) && FileUtil.list(output).stream()
                     .anyMatch(p -> !FileUtil.fileName(p).startsWith("."))) {
                 if (!o.force) {

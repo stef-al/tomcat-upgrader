@@ -23,6 +23,7 @@ public final class Replacements {
 
     private final Deque<Step> undo = new ArrayDeque<>();
     private final List<Step> done = new ArrayList<>();
+    private final List<Step> finish = new ArrayList<>();
 
     /**
      * Moves {@code entry} (a file or a directory) to {@code backup} before the run writes a new one in its place. The
@@ -65,6 +66,22 @@ public final class Replacements {
         done.add(step);
     }
 
+    /** A step to take after the commit or the rollback, such as releasing a lock. */
+    public void onFinish(Step step) {
+        finish.add(step);
+    }
+
+    private void finish() {
+        for (Step step : finish) {
+            try {
+                step.run();
+            } catch (IOException | RuntimeException e) {
+                Log.warn("Could not finish the run: %s", e.getMessage());
+            }
+        }
+        finish.clear();
+    }
+
     /** The run is complete: removes what it replaced. A step that fails is reported, the others still run. */
     public void commit() {
         for (Step step : done) {
@@ -76,6 +93,7 @@ public final class Replacements {
         }
         done.clear();
         undo.clear();
+        finish();
     }
 
     /** The run failed: undoes its replacements, the latest first. A step that fails is reported, the others still run. */
@@ -88,5 +106,6 @@ public final class Replacements {
             }
         }
         done.clear();
+        finish();
     }
 }

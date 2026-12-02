@@ -148,15 +148,20 @@ added when two Hosts would get the same name, as `public`/`eu-shop.example.com` 
 would), and the Host points there. The same goes for an `xmlBase` there: the context descriptors are copied to
 `conf/xmlbase-<engine>-<host>` and migrated, edited or disabled only there. Descriptors in an `xmlBase` inside
 CATALINA_BASE but outside `conf/` are carried over to the same place. Hosts that would share the default
-`webapps-javaee` get one each, so that no Host deploys the applications of another; next to a Host that configured
-that directory itself, the others get theirs even when they have nothing to put there. Copies of external applications
-go to `external-apps/` (or `--external-apps-dir`), below a directory of their Host when another one has the same name.
-A directory given with `--external-apps-dir` may serve several migrations: a `.tomcat-upgrader` file there names each
-copy and the CATALINA_BASE it was made for. A copy is replaced only for that CATALINA_BASE and only with `--force`, set
-aside while the run lasts like the output, removed when the run succeeds and put back if it fails; a copy that the
-CATALINA_BASE no longer uses goes the same way. Whatever else is in the directory stays, and the copy goes elsewhere. Two applications that would still deploy as one (`shop.war` and
-`shop/` in the same directory; `shop##2` is a version of its own) are an error: only the first one is migrated, and the
-context descriptor of the other is renamed to `*.xml.disabled`.
+`webapps-javaee` get one each, so that no Host deploys the applications of another; next to a Host that configured that
+directory itself, the others get theirs even when they have nothing to put there. Copies of external applications go to
+`external-apps/` (or `--external-apps-dir`), below a directory of their Host when another one has the same name. A
+directory given with `--external-apps-dir` may serve several migrations, which take turns (a run holds a lock on it
+until it is done): a `.tomcat-upgrader-copies` file there names each copy and the CATALINA_BASE it was made for. A copy
+is replaced only for that CATALINA_BASE and only with `--force`, set aside while the run lasts like the output, removed
+when the run succeeds and put back if it fails; a copy that the CATALINA_BASE no longer uses goes the same way, but
+never one that the new configuration still uses, such as an application that the installation now deploys from there. A
+failed run undoes only its own changes to that file. Whatever else is in the directory stays, and the copy goes
+elsewhere. Neither directory is taken for the other: an output is never a directory of copies, nor the reverse, and an
+application that the installation deploys from inside the output is refused, since `--force` replaces what is there. Two
+applications that would still deploy as one (`shop.war` and `shop/` in the same directory; `shop##2` is a version of its
+own) are an error: only the first one is migrated, and the context descriptor of the other is renamed to
+`*.xml.disabled`.
 
 A target CATALINA_HOME that serves a separate CATALINA_BASE (`--target-home` with `--source-base`), and a packaged one,
 is never written to: what would go there (jars and `setenv` scripts of the old CATALINA_HOME, the migration tool) goes
@@ -291,18 +296,19 @@ Exit codes: `0` done, `2` done with open errors, `1` failure, `64` usage error.
 | `--jar FILE`, `--embed-jars-dir DIR` | Spring Boot jars |
 | `--dockerfile FILE`, `--context DIR`, `--k8s FILE\|DIR`, `--docker-java N` | containers |
 
-Choose separate input and output paths. For directory copies, use a sibling directory or another location
-outside the input tree. For `migrate`, `--force` replaces a previous result, and only one: when migrate creates an
-output directory (or finds it empty), it writes a `.tomcat-upgrader` file there that names that very directory, and
-`--force` accepts no other evidence. A copy of an output, a directory that holds reports, a CATALINA_HOME that a
-migration used or any other non-empty directory is refused. The previous result is set aside in
-`.tomcat-upgrader-previous` while the new one is built, removed when the new one is complete, and put back if the run
-fails. Entries whose names start with a dot, such as `.git`, stay where they are: copying the new CATALINA_HOME does
-not overwrite them, nor bring the `.tomcat-upgrader` files of a migrated Tomcat used as `--target-home`. Dry runs apply
-the same checks to the output (that it is a directory or can become one, that it is empty or a previous result, that it
-stays apart from the inputs), so they fail where the commands would. For the other commands, `--force` writes into a non-empty output.
-An output that is reused must not contain a symbolic link that leads into an input, nor a hard link to an input file.
-A file or directory that the tool cannot read makes the command fail rather than leaving it out of a copy.
+Choose separate input and output paths. For directory copies, use a sibling directory or another location outside the
+input tree. For `migrate`, `--force` replaces a previous result, and only one: when migrate creates an output directory
+(or finds it empty), it writes a `.tomcat-upgrader` file there that names that very directory, and `--force` accepts no
+other evidence. A copy of an output, a directory that holds reports, a CATALINA_HOME that a migration used or any other
+non-empty directory is refused. The previous result is set aside in `.tomcat-upgrader-previous` while the new one is
+built, removed when the new one is complete, and put back if the run fails; a run that fails in a new output removes
+what it wrote there. Entries whose names start with a dot, such as `.git`, stay where they are: copying the new
+CATALINA_HOME does not overwrite them, nor bring the `.tomcat-upgrader` files of a migrated Tomcat used as
+`--target-home`. Dry runs apply the same checks to the output (that it is a directory or can become one, that it is
+empty or a previous result, that it stays apart from the inputs), so they fail where the commands would. For the other
+commands, `--force` writes into a non-empty output. An output that is reused must not contain a symbolic link that leads
+into an input, nor a hard link to an input file. A file or directory that the tool cannot read makes the command fail
+rather than leaving it out of a copy.
 
 ## Testing
 
