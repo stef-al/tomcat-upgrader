@@ -77,13 +77,14 @@ class OpenTextTest {
     }
 
     @Test
-    void javaxApplicationsAreNotDeployedInAJakartaInstance() {
+    void convertedJavaxApplicationsAreForTestsOnly() {
         OpenText.Detection otds = OpenText.detectApp("otdsws", null, scan("com/opentext/otds/X"));
         OpenText.Advice a = OpenText.advise(otds, true, TomcatVersion.parse("9.0.118"), TomcatVersion.parse("10.1.62"),
                 false);
-        assertEquals(Severity.ERROR, a.severity);
-        assertFalse(a.deploy);
+        assertEquals(Severity.WARNING, a.severity);
+        assertFalse(a.supported, "OpenText does not support it");
         assertTrue(a.message.contains("23.1 or later"), a.message);
+        assertTrue(a.message.contains("for tests only"), a.message);
 
         OpenText.Detection ac = OpenText.detectApp("archive", null, scan("com/opentext/ecm/asm/A"));
         OpenText.Advice b = OpenText.advise(ac, true, TomcatVersion.parse("9.0.118"), TomcatVersion.parse("11.0.29"),
@@ -99,7 +100,7 @@ class OpenTextTest {
         OpenText.Advice a = OpenText.advise(dctm, false, TomcatVersion.parse("10.1.40"),
                 TomcatVersion.parse("11.0.29"), false);
         assertEquals(Severity.WARNING, a.severity);
-        assertTrue(a.deploy);
+        assertTrue(a.supported);
         assertTrue(a.message.contains("from release 25.4"), a.message);
 
         OpenText.Detection otds = OpenText.detectApp("otdsws", null, scan("com/opentext/otds/X"));

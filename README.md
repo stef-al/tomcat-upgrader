@@ -10,8 +10,8 @@ depends on them:
 
 It works on the whole stack: the Tomcat installation with its configuration and customizations, deployed
 applications and server libraries, application source code (Maven, Gradle, Spring Boot), Spring Boot executable jars
-and container images. It never changes what it reads: results go to a new directory, together with a report that
-separates what was changed automatically from what needs a person.
+and container images. Migrations write a separate output unless you explicitly choose `source --in-place`.
+The report lists automatic edits and work that needs a person.
 
 ```
 java -jar tomcat-upgrader.jar migrate --source /opt/tomcat9 --output /opt/tomcat11 \
@@ -45,7 +45,7 @@ operating system).
 | Web applications (WARs, directories, external `docBase`) | Converted ahead of time (or deployed through `webapps-javaee`), descriptors migrated, bytecode scanned for APIs removed by the target, bundled container jars and frameworks reported. |
 | Maven/Gradle projects | Dependencies, Java level, `tomcat.version`, Spring Boot version, plugins, `javax` imports, `web.xml` schemas; optionally with OpenRewrite. |
 | Spring Boot executable jars | Embedded Tomcat reported; within its line replaced in the jar (nested jars stay STORED, index files updated). |
-| OpenText applications | OTDS, Content Server web services, Archive Center, Imaging Web Viewer, Brava!, Documentum, Application Security and others are recognized; javax releases are not converted in a major upgrade (OpenText supports its own releases on a Tomcat line), settings and native library paths to carry over are checked. See [docs/OPENTEXT.md](docs/OPENTEXT.md). |
+| OpenText applications | OTDS, Content Server web services, Archive Center, Imaging Web Viewer, Brava!, Documentum, Application Security and others are recognized; javax releases are migrated like other applications with a warning in a major upgrade (OpenText supports its own releases on a Tomcat line, not converted copies; `--vendor-apps skip` leaves them out, `--no-vendor-checks` turns the recognition off), settings and native library paths to carry over are checked. See [docs/OPENTEXT.md](docs/OPENTEXT.md). |
 | Dockerfiles, Kubernetes manifests, Helm values | Official `tomcat` image tags, JVM options in `ENV`/`env`, configuration files copied into images, embedded config maps. |
 | Installation layouts | Apache tarball (with or without a separate `CATALINA_BASE`), Debian/Ubuntu and RHEL packages (also from an extracted image or chroot), Windows service, official Docker image layout. |
 
@@ -56,7 +56,8 @@ mvn package         # runs the unit tests, writes target/tomcat-upgrader-1.0.0-a
 ./build.sh [test]   # the same jar without Maven: needs a JDK 11+ and the migration tool jar (see the script)
 ```
 
-The Maven build is reproducible: rebuilding unchanged sources gives a byte-identical `dist/tomcat-upgrader.jar`.
+The Maven build is reproducible: rebuilding unchanged sources with the same JDK gives a byte-identical
+`dist/tomcat-upgrader.jar` (the compressed bytes depend on the zlib the JDK uses, so another JDK build may differ).
 
 The tool runs on Java 11 or newer. The target Tomcat's Java (11 for 10.1, 17 for 11.0) is only needed for
 verification and is given with `--java-home`.
@@ -130,7 +131,56 @@ uses `HTTPS_PROXY`/`NO_PROXY`, or Java's own settings (`java -Dhttps.proxyHost=â
 those are given.
 
 Applications are converted ahead of time by default; `--apps legacy` deploys them through `webapps-javaee` instead,
-`--apps copy` copies them unchanged, `--apps skip` leaves them out.
+`--apps copy` copies them unchanged, `--apps skip` leaves them out and renames their context descriptors to
+`*.xml.disabled`, so that the new instance deploys none of them. An application needs conversion when its classes, JSPs
+or configuration files (XML, TLD, properties) refer to the javax packages that the profile converts. In
+`webapps-javaee` Tomcat converts only the namespace, so the tool still migrates the descriptors inside the
+applications, and adds the Apache migration tool to `lib/` when the target lacks it. Applications that a Tomcat 10 or
+11 installation deploys from its legacy app base stay there, carried over the same way, unless `--apps` is given:
+`--apps convert` puts every one of them into the app base ahead of time, converted by the same tool that Tomcat would
+use, and `--apps skip` leaves them out. As Tomcat does, an original in the legacy app base is used when it is newer
+than the application of the same name in the app base (Tomcat's conversion of it, which is then not migrated); an
+older one is not migrated, because Tomcat deploys the newer application.
+
+An `appBase` or `legacyAppBase` outside CATALINA_BASE (absolute, or reaching out with `..`) is not written to: the
+applications go to `appbase-<engine>-<host>` or `webapps-javaee-<engine>-<host>` in the new CATALINA_BASE (with a number
+added when two Hosts would get the same name, as `public`/`eu-shop.example.com` and `public-eu`/`shop.example.com`
+would), and the Host points there. The same goes for an `xmlBase` there: the context descriptors are copied to
+`conf/xmlbase-<engine>-<host>` and migrated, edited or disabled only there. Descriptors in an `xmlBase` inside
+CATALINA_BASE but outside `conf/` are carried over to the same place. Hosts that would share the default
+`webapps-javaee` get one each, so that no Host deploys the applications of another; next to a Host that configured that
+directory itself, the others get theirs even when they have nothing to put there.
+
+Copies of external applications go to `external-apps/` (or `--external-apps-dir`), below a directory of their Host when
+another one has the same name. A directory given with `--external-apps-dir` may serve several migrations, which take
+turns (a run holds a lock on it until it is done): a `.tomcat-upgrader-copies` file there names each copy with every
+CATALINA_BASE that uses it, the one it was made for and those that deploy it where it is (an installation whose
+descriptor points to a converted copy), and the marker of each output lists the copies it uses. A copy is replaced only
+for a CATALINA_BASE that alone uses it, and only with `--force`, set aside while the run lasts like the output, removed
+when the run succeeds and put back if it fails; a new release for one CATALINA_BASE goes elsewhere while another one
+still uses the copy. With `--force`, a CATALINA_BASE gives up the copies it no longer uses, also in directories it only
+deployed from, and a copy goes once none of the CATALINA_BASEs recorded for it uses it any more: a CATALINA_BASE counts
+as no longer using it only when the marker of its output lists what it uses without it (an output that is gone, or that
+an earlier build made, keeps its copies). A copy that the old installation deploys from stays as well. An installation
+that you point at a copy by hand is not recorded: migrate it once, or remove such copies yourself. A failed run puts
+that file back as it found it. Whatever else is in the directory stays, and the copy goes elsewhere. The manifest that
+earlier builds kept under the name `.tomcat-upgrader` is read and renamed on the first run, so that their copies are
+replaced in place.
+
+Nothing that one migration writes may lie in what another one replaces, and nothing a migration reads may lie in what it
+writes. An output is never a directory of copies, nor the reverse, nor inside one, nor inside another output;
+`--external-apps-dir` is neither inside an output (which `--force` replaces as a whole) nor around one. A previous
+result that holds a directory of copies or another output, as earlier builds allowed, is not replaced. The app bases,
+legacy app bases and `xmlBase` directories of all Hosts, the applications that descriptors point to and the class loader
+directories of `catalina.properties` must lie outside the outputs and must not contain them; `--external-apps-dir` must
+not lie inside any of them, nor contain any of them but applications. All of this is checked before anything moves, in
+dry runs too. Two applications that would still deploy as one (`shop.war` and `shop/` in the same directory; `shop##2`
+is a version of its own) are an error: only the first one is migrated, and the context descriptor of the other is
+renamed to `*.xml.disabled`.
+
+A target CATALINA_HOME that serves a separate CATALINA_BASE (`--target-home` with `--source-base`), and a packaged one,
+is never written to: what would go there (jars and `setenv` scripts of the old CATALINA_HOME, the migration tool) goes
+to the new CATALINA_BASE, which Tomcat reads first.
 
 `--verify` copies the migrated base to a temporary directory, shifts every port by `--port-offset` (10000), starts
 Tomcat with the target Java, requests every application (and `--probe` paths), stops it and adds the results and
@@ -146,6 +196,7 @@ java -jar tomcat-upgrader.jar convert --in shop.war --out shop-jakarta.war --tar
 ### Source projects: `source`
 
 ```
+java -jar tomcat-upgrader.jar source --project ~/src/shop --dry-run --target 11.0
 java -jar tomcat-upgrader.jar source --project ~/src/shop --output ~/src/shop-11 --target 11.0
 java -jar tomcat-upgrader.jar source --project ~/src/orders --in-place --target 11.0 --spring-boot-version 4.0.0
 java -jar tomcat-upgrader.jar source --project ~/src/orders --output ~/src/orders-new --engine openrewrite --run-build
@@ -212,9 +263,18 @@ Reports are written as Markdown, JSON and HTML (`--format`): to `<output>/upgrad
 `container`, to `<output>-upgrade-report/` next to a migrated project for `source`, and to `./tomcat-upgrade-report/`
 (`./tomcat-verify-report/` for `verify`) otherwise. `--report-dir` chooses another directory.
 
+`--dry-run` previews a migration and writes only its reports, to `./tomcat-upgrade-report/` or `--report-dir`:
+nothing is copied, converted or downloaded, and `--output` may be omitted. The preview reads what the migration
+reads (files a Dockerfile copies, `--target-home`, the entries of `--target-dist`, `--embed-jars-dir`) and lists the
+findings the migration would report, with its edits under **Planned automatic changes** (`analyze` is
+`migrate --dry-run`; `scan` also lists the descriptor edits `convert` would make). Whether an application needs
+converting is decided by the Apache migration tool itself, run with its output discarded. `--verify` needs a
+migration. For source projects, preview uses the built-in engine. OpenRewrite and `--run-build` require a working
+copy or an explicit in-place migration.
+
 - **Action required**: errors the tool could not fix (removed APIs used by your code, missing classes â€¦);
 - **Review**: behaviour changes and edits worth a look (entries marked "changed" were already edited);
-- **Changed automatically**: everything else the tool edited;
+- **Changed automatically** (**Planned automatic changes** in a dry run): everything else the tool edited;
 - **Information**: context, security fixes gained, behaviour notes.
 
 Exit codes: `0` done, `2` done with open errors, `1` failure, `64` usage error.
@@ -226,12 +286,15 @@ Exit codes: `0` done, `2` done with open errors, `1` failure, `64` usage error.
 | `--source DIR` | installation (CATALINA_HOME, or a CATALINA_BASE / conf directory) |
 | `--source-base DIR` | CATALINA_BASE when separate |
 | `--target VERSION` | `11.0`, `10.1`, `9.0`, an exact version or `patch` |
-| `--output DIR` | where the migrated installation (or project) is written; must be empty (`--force`) |
+| `--output DIR` | where the migrated installation (or project) is written; must be empty (`--force`: see below) |
+| `--dry-run` | preview migration changes and write a report |
 | `--target-home DIR` / `--target-dist FILE` | target distribution to use instead of downloading |
 | `--java-home JDK` | Java the new instance runs on (checks JVM options, used by `--verify`) |
 | `--layout auto\|tarball\|debian\|rpm\|windows\|docker` | override layout detection |
 | `--apps convert\|legacy\|copy\|skip` | how applications are handled (default `convert`) |
-| `--vendor-apps auto\|convert\|legacy\|copy\|skip` | how OpenText applications are handled (default `auto`: only what OpenText supports on the target line is deployed) |
+| `--external-apps-dir DIR` | where the converted copies of applications outside the installation go, outside every output and application (default `external-apps/` in the new CATALINA_BASE); several migrations may share it |
+| `--vendor-apps auto\|convert\|legacy\|copy\|skip` | how OpenText applications are handled (default `auto`: like the others, with a warning where OpenText does not support the result; `skip` leaves them out) |
+| `--no-vendor-checks` | do not recognize OpenText applications and libraries, nor run the OpenText checks |
 | `--profile tomcat\|ee\|servlet` | which `javax` packages to convert: Tomcat's specifications, all of Java EE, or only Servlet (`ee` is the default for source projects; `servlet` needs migration tool 1.0.9 or newer; the Maven build bundles 1.0.13) |
 | `--preserve-behavior` | pin old defaults where possible |
 | `--include-stock-apps` | keep bundled webapps the old installation did not have |
@@ -248,6 +311,25 @@ Exit codes: `0` done, `2` done with open errors, `1` failure, `64` usage error.
 | `--jar FILE`, `--embed-jars-dir DIR` | Spring Boot jars |
 | `--dockerfile FILE`, `--context DIR`, `--k8s FILE\|DIR`, `--docker-java N` | containers |
 
+Choose separate input and output paths. For directory copies, use a sibling directory or another location outside the
+input tree. For `migrate`, `--force` replaces a previous result, and only one: when migrate creates an output directory
+(or finds it empty), it writes a `.tomcat-upgrader` file there that names that very directory, and `--force` accepts no
+other evidence (the markers of earlier builds that name the directory count too). A copy of an output, a directory that
+holds reports, a CATALINA_HOME that a migration used or any other non-empty directory is refused. The previous result is
+set aside in `.tomcat-upgrader-previous` while the new one is built, removed when the new one is complete, and put back
+if the run fails; a run that fails in a new output removes what it wrote there, and the directory itself when it created
+it. A run holds a lock on each output (`.tomcat-upgrader.lock`) from its start to that commit or rollback: a second
+migration of the same output stops at once instead of replacing it or being rolled back by the first, and none reads an
+output that another one is writing as its source or `--target-home`; a lock file left by a run that was killed holds
+nothing. Entries whose names start with a dot, such as `.git`, stay where they are: copying the new CATALINA_HOME does
+not overwrite them, nor bring the `.tomcat-upgrader` files of a migrated Tomcat used as `--target-home`. Dry runs apply
+the same checks to the output (that it is a directory or can become one, that it is empty or a previous result, that it
+stays apart from the inputs and from other outputs, that no migration is writing it), so they fail where the commands
+would. For the other commands, `--force` writes into a non-empty output. An output that is reused must not contain a
+symbolic link that leads into an input, nor a hard link to an input file. A file or directory that the tool cannot read
+makes the command fail rather than leaving it out of a copy. Locks may not work on network file systems: do not run two
+migrations of the same directories at once there.
+
 ## Testing
 
 - **Unit tests**: run by `mvn package` (or `./build.sh test`), JUnit 5.
@@ -255,8 +337,11 @@ Exit codes: `0` done, `2` done with open errors, `1` failure, `64` usage error.
   tarball, Tomcat 10.1 with separate base and systemd unit, Debian package layout, Windows service, Docker and
   Kubernetes files, Maven/Gradle/Spring Boot projects, a Spring Boot jar, OpenText applications) and migrates them,
   starting the results on official Apache distributions and probing every test application. It needs `TC9_HOME`,
-  `TC101_HOME`, `TC11_HOME` (and `TC9_NEW_HOME`, `TC101_NEW_HOME` for the minor-upgrade scenarios). Without network
-  access the scripts in [tools/dev](tools/dev/README.md) assemble such distributions.
+  `TC101_HOME`, `TC11_HOME` (and `TC9_NEW_HOME`, `TC101_NEW_HOME` for the minor-upgrade scenarios). Set
+  `TC9_JAVA_HOME` if the Java 8 JDK for the Tomcat 9 patch scenario is not in `/usr/lib/jvm/java-8-openjdk-amd64`.
+  Every migration of an installation, a container, a Spring Boot jar and the built-in source migrations first runs
+  as a dry run, which must write nothing and plan exactly the findings the migration then reports. Without network access the scripts in [tools/dev](tools/dev/README.md) assemble such
+  distributions.
 - **With network access** (`E2E_NETWORK=1`): downloads from the Apache mirrors (newest release, archive, cache,
   offline mode, a corrupted cache entry), real Spring Boot 2.7, 3.3 and 4.0 applications built with Maven whose
   embedded Tomcat is replaced from Maven Central and which are then run, the migrated Maven, Gradle and Spring

@@ -102,9 +102,11 @@ public final class SourceTextMigrator {
             }
         });
         if (converted > 0 || renamed > 0) {
-            ctx.add(Rules.SRC_TEXT.finding(Severity.INFO).file(FileUtil.fileName(root)).fixed(true)
-                    .message("Converted javax references in " + converted + " file(s)" + (renamed > 0 ? ", renamed "
-                            + renamed + " service file(s)" : "")).build());
+            // named after the project, also when a copy of it was migrated
+            Path project = ctx.options.project != null ? ctx.options.project : root;
+            ctx.add(Rules.SRC_TEXT.finding(Severity.INFO).file(FileUtil.fileName(project)).fixed(true)
+                    .message((ctx.options.dryRun ? "Would update " : "Updated ") + converted + " source/resource "
+                            + "file(s)" + (renamed > 0 ? ", " + renamed + " service file rename(s)" : "")).build());
         }
     }
 
@@ -117,7 +119,9 @@ public final class SourceTextMigrator {
         Path target = file;
         if (rel.contains("META-INF/services/") && Namespaces.usesJavax(name, profile) && ctx.toJakarta()) {
             target = file.resolveSibling(Namespaces.convert(name, profile));
-            Files.move(file, target);
+            if (!ctx.options.dryRun) {
+                Files.move(file, target);
+            }
             renamed++;
         }
         int dot = name.lastIndexOf('.');
@@ -126,7 +130,7 @@ public final class SourceTextMigrator {
         if (!EXT.contains(ext) && !service) {
             return;
         }
-        FileUtil.Text t = FileUtil.readText(target);
+        FileUtil.Text t = FileUtil.readText(ctx.options.dryRun ? file : target);
         String s = t.content;
         String out = ctx.toJakarta() ? Namespaces.convert(s, profile) : s;
         if ((ext.equals("java") || ext.equals("kt") || ext.equals("groovy")) && SERVLET_6.in(ctx.targetVersion)) {
@@ -149,7 +153,9 @@ public final class SourceTextMigrator {
                     io.github.tomcatupgrader.config.ServerXmlMigrator.Kind.CONTEXT);
         }
         if (!out.equals(s)) {
-            FileUtil.write(target, t, out);
+            if (!ctx.options.dryRun) {
+                FileUtil.write(target, t, out);
+            }
             converted++;
         }
     }

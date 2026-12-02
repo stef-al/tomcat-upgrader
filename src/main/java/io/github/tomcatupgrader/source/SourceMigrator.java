@@ -5,7 +5,6 @@ import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
-import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.List;
@@ -37,21 +36,39 @@ public final class SourceMigrator {
         if (!Files.isDirectory(project)) {
             throw new IOException("Project directory not found: " + project);
         }
+        project = project.toRealPath();
+        if (o.inPlace && o.output != null) {
+            throw new IllegalArgumentException("Choose either --in-place or --output for the migrated project");
+        }
+        if (o.dryRun && (o.runBuild || o.engine == Options.Engine.OPENREWRITE)) {
+            throw new IllegalArgumentException("--dry-run previews the built-in engine. Run builds and OpenRewrite "
+                    + "on a migrated copy with --output.");
+        }
+        if (!o.inPlace && o.output != null) {
+            // read-only checks, in a dry run too, so that it fails where the migration would
+            Path out = o.output.toAbsolutePath().normalize();
+            FileUtil.requireDirectory(out, "Output");
+            FileUtil.requireSeparatePaths(project, out);
+            if (Files.exists(out) && !FileUtil.list(out).isEmpty() && !o.force) {
+                throw new IOException("Output " + out + " is not empty (use --force)");
+            }
+            FileUtil.requireNoLinksInto(out, List.of(project));
+        }
         Path work;
-        if (o.inPlace) {
+        if (o.inPlace || o.dryRun) {
             work = project;
         } else {
             if (o.output == null) {
                 throw new IllegalArgumentException("--output (a copy is migrated) or --in-place is required");
             }
             work = o.output.toAbsolutePath().normalize();
-            if (Files.exists(work) && !FileUtil.list(work).isEmpty() && !o.force) {
-                throw new IOException("Output " + work + " is not empty (use --force)");
-            }
-            copyProject(project, work);
+            // build output and tool caches stay behind; every directory and file is checked before it is written
+            FileUtil.copyTree(project, work, dir -> COPY_SKIP.contains(FileUtil.fileName(dir)));
         }
         ctx.report.meta("Project", project);
-        ctx.report.meta("Migrated copy", work);
+        if (!o.dryRun) {
+            ctx.report.meta("Migrated copy", work);
+        }
         List<Path> poms = find(work, "pom.xml");
         List<Path> gradle = new ArrayList<>(find(work, "build.gradle"));
         gradle.addAll(find(work, "build.gradle.kts"));
@@ -69,26 +86,6 @@ public final class SourceMigrator {
             build(work, !poms.isEmpty());
         }
         return work;
-    }
-
-    private void copyProject(Path from, Path to) throws IOException {
-        Files.walkFileTree(from, new SimpleFileVisitor<Path>() {
-            @Override
-            public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) throws IOException {
-                if (!dir.equals(from) && COPY_SKIP.contains(FileUtil.fileName(dir))) {
-                    return FileVisitResult.SKIP_SUBTREE;
-                }
-                Files.createDirectories(to.resolve(from.relativize(dir).toString()));
-                return FileVisitResult.CONTINUE;
-            }
-
-            @Override
-            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
-                Files.copy(file, to.resolve(from.relativize(file).toString()), StandardCopyOption.REPLACE_EXISTING,
-                        StandardCopyOption.COPY_ATTRIBUTES);
-                return FileVisitResult.CONTINUE;
-            }
-        });
     }
 
     private static List<Path> find(Path root, String name) throws IOException {
@@ -133,7 +130,7 @@ public final class SourceMigrator {
             FileUtil.Text t = FileUtil.readText(p);
             PomMigrator pm = new PomMigrator(ctx);
             String out = pm.migrate(t.content, FileUtil.rel(work, p));
-            if (!out.equals(t.content)) {
+            if (!ctx.options.dryRun && !out.equals(t.content)) {
                 FileUtil.write(p, t, out);
                 ctx.report.fileWritten(p.toString());
             }
@@ -141,7 +138,7 @@ public final class SourceMigrator {
         for (Path g : gradle) {
             FileUtil.Text t = FileUtil.readText(g);
             String out = new GradleMigrator(ctx).migrate(t.content, FileUtil.rel(work, g));
-            if (!out.equals(t.content)) {
+            if (!ctx.options.dryRun && !out.equals(t.content)) {
                 FileUtil.write(g, t, out);
                 ctx.report.fileWritten(g.toString());
             }

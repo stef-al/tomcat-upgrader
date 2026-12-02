@@ -129,38 +129,54 @@ public final class SpringBootJarTool {
             ctx.add(Rules.APP_SPRING_BOOT.finding(Severity.WARNING).file(label).message("Spring Boot " + info.springBoot
                     + " normally embeds Tomcat " + sbLine).build());
         }
-        if (out == null || ctx.options.dryRun) {
+        boolean dry = ctx.options.dryRun;
+        if (out == null && !dry) {
             ctx.add(Rules.APP_SPRING_BOOT.finding(Severity.INFO).file(label).message("Embedded Tomcat " + embedded
-                    + " can be patched to " + target + " (same line); pass --output to write a patched copy").build());
+                    + " can be patched to " + target + " (same line). Pass --output to write a patched copy.").build());
             return;
+        }
+        if (!dry) {
+            FileUtil.requireSeparatePaths(jar, out);
         }
         Map<String, byte[]> replacements = new LinkedHashMap<>();
         List<String> renamed = new ArrayList<>();
         for (Map.Entry<String, String> e : info.embedJars.entrySet()) {
-            byte[] data = embedJar(e.getValue(), target.toString());
             String newName = e.getKey().replaceAll("-\\d+\\.\\d+\\.\\d+(?:-M\\d+)?\\.jar$", "-" + target + ".jar");
-            replacements.put(e.getKey() + "\u0000" + newName, data);
+            if (dry) {
+                // a dry run checks what the patch needs locally and downloads nothing
+                requireAvailable(e.getValue(), target.toString());
+            } else {
+                replacements.put(e.getKey() + "\u0000" + newName, embedJar(e.getValue(), target.toString()));
+            }
             renamed.add(FileUtil.fileName(java.nio.file.Paths.get(e.getKey())) + " -> " + FileUtil.fileName(
                     java.nio.file.Paths.get(newName)));
         }
-        rewrite(jar, out, replacements, embedded.toString(), target.toString());
+        if (!dry) {
+            rewrite(jar, out, replacements, embedded.toString(), target.toString());
+        }
         ctx.add(Rules.APP_SPRING_BOOT.finding(Severity.WARNING).file(label).fixed(true).message("Replaced the embedded "
-                + "Tomcat " + embedded + " with " + target + " in " + out + "; run the application's tests - Spring "
-                + "Boot " + info.springBoot + " was built against " + embedded).detail(String.join("\n", renamed))
-                .build());
+                + "Tomcat " + embedded + " with " + target + (out != null ? " in " + out : "") + "; run the "
+                + "application's tests - Spring Boot " + info.springBoot + " was built against " + embedded)
+                .detail(String.join("\n", renamed)).build());
+    }
+
+    /** Fails like {@link #embedJar} when a replacement jar cannot be had, without downloading it. */
+    private void requireAvailable(String artifact, String version) throws IOException {
+        String name = artifact + "-" + version + ".jar";
+        if (ctx.options.embedJarsDir != null) {
+            if (!Files.isRegularFile(ctx.options.embedJarsDir.resolve(name))) {
+                throw new IOException(name + " not found in " + ctx.options.embedJarsDir);
+            }
+        } else if (ctx.options.offline) {
+            throw new IOException("Offline: pass --embed-jars-dir with " + name);
+        }
     }
 
     private byte[] embedJar(String artifact, String version) throws IOException {
+        requireAvailable(artifact, version);
         String name = artifact + "-" + version + ".jar";
         if (ctx.options.embedJarsDir != null) {
-            Path p = ctx.options.embedJarsDir.resolve(name);
-            if (Files.isRegularFile(p)) {
-                return Files.readAllBytes(p);
-            }
-            throw new IOException(name + " not found in " + ctx.options.embedJarsDir);
-        }
-        if (ctx.options.offline) {
-            throw new IOException("Offline: pass --embed-jars-dir with " + name);
+            return Files.readAllBytes(ctx.options.embedJarsDir.resolve(name));
         }
         String base = "https://repo.maven.apache.org/maven2/org/apache/tomcat/embed/" + artifact + "/" + version + "/";
         byte[] jar;

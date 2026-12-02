@@ -30,6 +30,7 @@ public final class Report {
     }
 
     private final String command;
+    private final boolean dryRun;
     private final ZonedDateTime started = ZonedDateTime.now();
     private final Map<String, String> metadata = new LinkedHashMap<>();
     private final List<Finding> findings = new ArrayList<>();
@@ -39,7 +40,16 @@ public final class Report {
     private final List<String> nextSteps = new ArrayList<>();
 
     public Report(String command) {
+        this(command, false);
+    }
+
+    public Report(String command, boolean dryRun) {
         this.command = command;
+        this.dryRun = dryRun;
+    }
+
+    public boolean dryRun() {
+        return dryRun;
     }
 
     public String command() {

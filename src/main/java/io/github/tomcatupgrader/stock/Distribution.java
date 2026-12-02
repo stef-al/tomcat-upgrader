@@ -120,7 +120,7 @@ public final class Distribution {
                 throw new IOException(archive + " does not look like a Tomcat distribution");
             }
             Files.createDirectories(dest);
-            FileUtil.copyTree(root, dest);
+            FileUtil.copyIntoOutput(root, dest);
             for (Path sh : FileUtil.list(dest.resolve("bin"))) {
                 if (sh.toString().endsWith(".sh")) {
                     FileUtil.makeExecutable(sh);

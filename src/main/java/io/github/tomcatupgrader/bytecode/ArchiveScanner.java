@@ -85,6 +85,16 @@ public final class ArchiveScanner {
         public boolean springBootLayout;
         public boolean precompiledJsp;
         public final Set<String> textFilesWithJavax = new TreeSet<>();
+
+        /** For messages: the javax packages used, or else the JSPs and configuration files that refer to javax. */
+        public String javaxEvidence(int max) {
+            if (!javaxPackages.isEmpty()) {
+                return "javax packages: " + summarize(javaxPackages, max);
+            }
+            Set<String> files = new TreeSet<>(jspJavax);
+            files.addAll(textFilesWithJavax);
+            return "javax in " + summarize(files, max);
+        }
         public final List<String> errors = new ArrayList<>();
     }
 

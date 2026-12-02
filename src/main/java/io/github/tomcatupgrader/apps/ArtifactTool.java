@@ -41,19 +41,47 @@ public final class ArtifactTool {
         return s;
     }
 
+    /** The scan command: the analysis, with the descriptor edits {@code convert} would make. */
+    public void scanAndPlan(Path in) throws IOException {
+        scan(in);
+        planDescriptors(new AppConverter(ctx), in, FileUtil.fileName(in));
+    }
+
+    private int planDescriptors(AppConverter c, Path in, String label) throws IOException {
+        return FileUtil.fileName(in).endsWith(".jar") ? 0 : c.planDescriptors(in, label, ctx.toJakarta());
+    }
+
+    /** Converts {@code in} to {@code out}; in a dry run, reports what the conversion would do and writes nothing. */
     public void convert(Path in, Path out) throws IOException {
         Report.AppSummary s = scan(in);
+        AppConverter c = new AppConverter(ctx);
         if (ctx.options.dryRun) {
+            int descriptors = planDescriptors(c, in, FileUtil.fileName(out != null ? out : in));
+            boolean converts = false;
+            if (ctx.toJakarta()) {
+                try {
+                    // the migration tool's own verdict: it also converts text files such as properties
+                    converts = c.wouldConvert(in);
+                } catch (IOException | java.io.UncheckedIOException e) {
+                    Log.debug("Predicting the conversion of %s from the scan: %s", in, e.getMessage());
+                    converts = "javax".equals(s.namespace) || "mixed".equals(s.namespace);
+                }
+            }
+            s.action = (converts ? "would be converted to jakarta" : ctx.toJakarta()
+                    ? "would be copied (nothing to convert)"
+                    : "would be copied (no conversion for Tomcat " + ctx.targetVersion.line() + ")")
+                    + (descriptors > 0 ? ", " + descriptors + " descriptor(s) migrated" : "");
+            ctx.add(Rules.APP_CONVERTED.finding(Severity.INFO).file(s.name).fixed(true)
+                    .message(s.action + (out != null ? " -> " + out : "")).build());
             return;
         }
-        AppConverter c = new AppConverter(ctx);
         boolean changed = false;
         if (ctx.toJakarta()) {
             changed = c.convert(in, out);
-        } else if (java.nio.file.Files.isDirectory(in)) {
-            io.github.tomcatupgrader.util.FileUtil.copyTree(in, out);
+        } else if (Files.isDirectory(in)) {
+            FileUtil.copyTree(in, out);
         } else {
-            io.github.tomcatupgrader.util.FileUtil.copyFile(in, out);
+            FileUtil.copyFile(in, out);
         }
         int descriptors = 0;
         if (!FileUtil.fileName(in).endsWith(".jar")) {

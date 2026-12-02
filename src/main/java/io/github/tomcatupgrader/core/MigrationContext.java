@@ -31,6 +31,9 @@ public final class MigrationContext {
 
     public final Options options;
     public final Report report;
+    /** What the run replaces in place: kept aside until it succeeds, put back if it fails. */
+    public final io.github.tomcatupgrader.util.Replacements replacements =
+            new io.github.tomcatupgrader.util.Replacements();
     public TomcatInstallation source;
     public TomcatVersion sourceVersion;
     public TomcatVersion targetVersion;
@@ -39,6 +42,21 @@ public final class MigrationContext {
     /** Output CATALINA_HOME and CATALINA_BASE. Equal unless the source used a separate base. */
     public Path outHome;
     public Path outBase;
+    /** The output directories that the run fills (and that --force may replace), once checked. */
+    public final List<Path> outputDirs = new ArrayList<>();
+    /**
+     * The copies of external applications in directories of copies (--external-apps-dir) that the new configuration
+     * uses, as their real paths: the marker of the output lists them, so that other migrations keep them.
+     */
+    public final java.util.Set<String> copiesInUse = new java.util.TreeSet<>();
+    /** The copies that the previous result in the output used (--force), as its marker lists them. */
+    public final java.util.Set<String> previousUses = new java.util.TreeSet<>();
+    /** The lock files of the directories this run changes (held) or reads (checked in passing). */
+    private final java.util.Set<Path> locks = new java.util.HashSet<>();
+    /** Whether this run installs the new CATALINA_HOME and may write to it; false for a shared or packaged home. */
+    public boolean homeWritable;
+    /** In a dry run: the files of the target distribution that the migration would install as CATALINA_HOME. */
+    public io.github.tomcatupgrader.stock.TargetContents plannedHome;
     public JavaRuntime targetJava;
     public StockConfig stock = StockConfig.bundled();
     /** catalina.properties values and -D options, used to resolve ${...} in configuration. */
@@ -50,6 +68,48 @@ public final class MigrationContext {
     public MigrationContext(Options options, Report report) {
         this.options = options;
         this.report = report;
+    }
+
+    /**
+     * Takes the lock {@code name} of {@code dir}, which this run changes, until it is committed or rolled back; a dry
+     * run, which changes nothing, only fails the same way when another migration holds it.
+     *
+     * @param what how the user named the directory, for the message
+     * @throws java.io.IOException when another migration holds it
+     */
+    public void lock(Path dir, String name, String what) throws java.io.IOException {
+        String busy = "Another migration is using " + dir + " (" + what + "): run them one after the other";
+        if (options.dryRun) {
+            if (lockFile(dir, name)) {
+                io.github.tomcatupgrader.util.DirectoryLock.probe(dir, name, busy);
+            }
+            return;
+        }
+        List<Path> created = io.github.tomcatupgrader.util.DirectoryLock.createDirectories(dir);
+        if (lockFile(dir, name)) {
+            io.github.tomcatupgrader.util.DirectoryLock l = io.github.tomcatupgrader.util.DirectoryLock.take(dir, name,
+                    busy, created);
+            replacements.onFinish(l::release);
+        }
+    }
+
+    /**
+     * Fails when another migration changes {@code dir}, which this run reads: it holds the lock {@code name} there.
+     */
+    public void checkNotLocked(Path dir, String name, String what) throws java.io.IOException {
+        if (lockFile(dir, name)) {
+            io.github.tomcatupgrader.util.DirectoryLock.probe(dir, name, "Another migration is changing " + dir
+                    + " (" + what + "): run them one after the other");
+        }
+    }
+
+    /**
+     * Whether the lock file {@code name} of {@code dir} is new to this run. A lock file is opened once only, whatever
+     * path leads to it: closing a second channel to it would let go of the lock held through the first.
+     */
+    private boolean lockFile(Path dir, String name) throws java.io.IOException {
+        Path d = java.nio.file.Files.isDirectory(dir) ? dir.toRealPath() : dir.toAbsolutePath().normalize();
+        return locks.add(d.resolve(name));
     }
 
     public boolean crossed(Since since) {

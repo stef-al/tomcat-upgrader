@@ -7,12 +7,19 @@ import java.util.List;
 /** All command line options. Plain fields keep the CLI parser and the tests simple. */
 public final class Options {
 
-    /** How OpenText (vendor) applications are handled: AUTO deploys only what OpenText supports on the target. */
+    /**
+     * How OpenText (vendor) applications are handled: AUTO like the other applications (--apps), with a warning where
+     * OpenText does not support the result; SKIP leaves them out.
+     */
     public enum VendorMode {
         AUTO, CONVERT, LEGACY, COPY, SKIP
     }
 
     public VendorMode vendorApps = VendorMode.AUTO;
+    /** Whether --vendor-apps was given. */
+    public boolean vendorAppsSet;
+    /** Recognize OpenText applications and libraries and run the OpenText checks (off with --no-vendor-checks). */
+    public boolean vendorChecks = true;
 
     public enum AppsMode {
         /** Convert javax applications to jakarta ahead of time (default). */
@@ -43,6 +50,8 @@ public final class Options {
     public Path javaHome;
     public String layout = "auto";
     public AppsMode appsMode = AppsMode.CONVERT;
+    /** Whether --apps was given (applications in a legacy app base stay there otherwise). */
+    public boolean appsModeSet;
     public String profile = "TOMCAT";
     /** Whether --profile was given (source projects default to EE otherwise). */
     public boolean profileSet;

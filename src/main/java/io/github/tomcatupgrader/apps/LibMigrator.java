@@ -72,7 +72,7 @@ public final class LibMigrator {
         boolean javax = !r.javaxPackages.isEmpty();
         Libraries.Advice advice = self == null ? null : Libraries.adviceFor(self);
         internalChecks(r, where);
-        OpenText.Detection vendor = OpenText.detectLib(FileUtil.fileName(src), r);
+        OpenText.Detection vendor = ctx.options.vendorChecks ? OpenText.detectLib(FileUtil.fileName(src), r) : null;
         if (vendor != null) {
             ctx.vendorApps.add(vendor);
             ctx.add(Rules.VENDOR_APP.finding(javax && ctx.toJakarta() ? Severity.WARNING : Severity.INFO).file(where)
@@ -85,7 +85,7 @@ public final class LibMigrator {
             if (!ctx.options.dryRun) {
                 converter.convert(real, dest);
             }
-            ctx.add(Rules.LIB_CONVERTED.finding(Severity.WARNING).file(where).fixed(!ctx.options.dryRun)
+            ctx.add(Rules.LIB_CONVERTED.finding(Severity.WARNING).file(where).fixed(true)
                     .message((ctx.options.dryRun ? "Would convert " : "Converted ") + FileUtil.fileName(src)
                             + " from javax to jakarta (uses " + ArchiveScanner.summarize(r.javaxPackages, 4) + ")")
                     .build());
@@ -161,6 +161,38 @@ public final class LibMigrator {
      *
      * @param ownsHome whether the new CATALINA_HOME was created by this run (otherwise it is not written to)
      */
+    /**
+     * The directories and jars from outside CATALINA_BASE and CATALINA_HOME that catalina.properties adds to the class
+     * loaders: the new installation uses them where they are, like the old one.
+     */
+    public static List<WebappMigrator.SourceLocation> loaderLocations(MigrationContext ctx, String catalinaProperties) {
+        List<WebappMigrator.SourceLocation> out = new ArrayList<>();
+        PropertiesFile p = PropertiesFile.parse(catalinaProperties);
+        for (String key : new String[] {"common.loader", "server.loader", "shared.loader"}) {
+            String v = p.get(key);
+            if (v == null) {
+                continue;
+            }
+            for (String item : PropertiesFile.listItems(v)) {
+                String raw = item.replace("\"", "").trim();
+                if (raw.startsWith("${catalina.base}") || raw.startsWith("${catalina.home}")) {
+                    continue;
+                }
+                String path = ctx.resolve(raw).replace("/*.jar", "").replace("\\*.jar", "");
+                try {
+                    Path dir = Paths.get(path);
+                    if (dir.isAbsolute()) {
+                        out.add(new WebappMigrator.SourceLocation(dir.normalize(), "the " + key + " entry " + raw
+                                + " of conf/catalina.properties", false));
+                    }
+                } catch (java.nio.file.InvalidPathException e) {
+                    // not a path (a URL): nothing on disk to keep apart
+                }
+            }
+        }
+        return out;
+    }
+
     public void migrateLoaderPaths(String catalinaProperties, Path srcBase, Path srcHome, Path outBase, Path outHome,
             boolean ownsHome) throws IOException {
         PropertiesFile p = PropertiesFile.parse(catalinaProperties);
@@ -209,7 +241,7 @@ public final class LibMigrator {
                         migrate(src, dest, label);
                         looseClasses(src, label);
                     }
-                    ctx.add(Rules.LIB_EXTERNAL.finding(Severity.INFO).file("conf/catalina.properties").fixed(!ctx.options.dryRun)
+                    ctx.add(Rules.LIB_EXTERNAL.finding(Severity.INFO).file("conf/catalina.properties").fixed(true)
                             .message((ctx.options.dryRun ? "Would migrate " : "Migrated ") + key + " entry " + raw
                                     + (inHome && !ownsHome ? " into the new CATALINA_BASE (the new CATALINA_HOME is "
                                             + "not written to; change the entry to ${catalina.base}/" + rel + ")"
