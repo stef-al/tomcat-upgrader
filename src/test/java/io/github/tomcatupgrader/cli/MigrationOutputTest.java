@@ -1892,7 +1892,13 @@ class MigrationOutputTest {
                 z.closeEntry();
             }
         }
-        Path embed = write("embed/tomcat-embed-core-10.1.34.jar", "new").getParent();
+        Path embed = Files.createDirectories(temp.resolve("embed"));
+        try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(
+                embed.resolve("tomcat-embed-core-10.1.34.jar")))) {
+            zip.putNextEntry(new ZipEntry("META-INF/MANIFEST.MF"));
+            zip.write("Manifest-Version: 1.0\n\n".getBytes(StandardCharsets.UTF_8));
+            zip.closeEntry();
+        }
         Path output = temp.resolve("patched.jar");
         String[] options = {"--jar", jar.toString(), "--target", "10.1.34", "--embed-jars-dir", embed.toString(),
             "--output", output.toString()};

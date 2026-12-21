@@ -195,6 +195,10 @@ java -jar tomcat-upgrader.jar scan --in shop.war --target 11.0
 java -jar tomcat-upgrader.jar convert --in shop.war --out shop-jakarta.war --target 11.0
 ```
 
+For a single WAR or JAR, `convert` and `springboot` write a temporary file next to the destination and publish it
+with an atomic rename once the archive and reports are complete. If conversion or reporting fails, an existing
+archive stays in place. Dry runs check the same input and output paths, including aliases and report filenames.
+
 ### Source projects: `source`
 
 ```
@@ -224,7 +228,10 @@ java -jar tomcat-upgrader.jar springboot --jar orders.jar --output orders-patche
 
 The embedded Tomcat jars are replaced with a newer release of the same line: by default the newest one, or the one
 given with `--target`. They come from Maven Central, checked against its SHA-512 (SHA-1 for old artifacts), or from
-`--embed-jars-dir`. Moving to another line requires a Spring Boot upgrade in source.
+`--embed-jars-dir`. The output must be separate from every replacement JAR. Local replacements are checked for a
+readable archive and matching version metadata when available. Duplicate Tomcat modules, cross-line swaps and
+module downgrades stop the patch. The command updates the classpath and layer indexes, including custom locations
+declared in the Spring Boot manifest. Moving to another line requires a Spring Boot upgrade in source.
 
 ### Containers: `container`
 

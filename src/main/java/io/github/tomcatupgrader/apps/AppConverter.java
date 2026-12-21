@@ -6,7 +6,6 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.util.Enumeration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -28,6 +27,7 @@ import io.github.tomcatupgrader.config.ServerXmlMigrator;
 import io.github.tomcatupgrader.config.WebXmlMigrator;
 import io.github.tomcatupgrader.core.MigrationContext;
 import io.github.tomcatupgrader.util.FileUtil;
+import io.github.tomcatupgrader.util.StagedFile;
 
 /**
  * Converts applications and libraries from javax to jakarta with the Apache Tomcat migration tool for Jakarta EE,
@@ -187,35 +187,52 @@ public final class AppConverter {
     }
 
     public static void replaceEntryBytes(Path zip, Map<String, byte[]> replacements) throws IOException {
-        Path tmp = zip.resolveSibling(zip.getFileName() + ".tmp");
+        try (StagedFile output = new StagedFile(zip)) {
+            rewrite(zip, output.stage(), replacements);
+            output.publish();
+        }
+    }
+
+    private static void rewrite(Path zip, Path tmp, Map<String, byte[]> replacements) throws IOException {
         try (ZipFile z = new ZipFile(zip.toFile()); OutputStream os = Files.newOutputStream(tmp);
                 ZipOutputStream out = new ZipOutputStream(os)) {
+            if (z.getComment() != null) {
+                out.setComment(z.getComment());
+            }
             Enumeration<? extends ZipEntry> en = z.entries();
             while (en.hasMoreElements()) {
                 ZipEntry e = en.nextElement();
-                byte[] data;
-                if (replacements.containsKey(e.getName())) {
-                    data = replacements.get(e.getName());
-                } else {
-                    try (InputStream in = z.getInputStream(e)) {
-                        data = in.readAllBytes();
-                    }
-                }
-                ZipEntry n = new ZipEntry(e.getName());
-                n.setTime(e.getTime());
-                if (e.getMethod() == ZipEntry.STORED) {
-                    n.setMethod(ZipEntry.STORED);
-                    CRC32 crc = new CRC32();
-                    crc.update(data);
-                    n.setCrc(crc.getValue());
-                    n.setSize(data.length);
-                    n.setCompressedSize(data.length);
-                }
-                out.putNextEntry(n);
-                out.write(data);
-                out.closeEntry();
+                writeEntry(z, e, out, e.getName(), replacements.get(e.getName()), e.getMethod() == ZipEntry.STORED);
             }
         }
-        Files.move(tmp, zip, StandardCopyOption.REPLACE_EXISTING);
+    }
+
+    /** Copy one archive entry, streaming unchanged content even when switching a nested jar to STORED. */
+    public static void writeEntry(ZipFile archive, ZipEntry entry, ZipOutputStream result, String name,
+            byte[] replacement, boolean stored) throws IOException {
+        ZipEntry updated = new ZipEntry(name);
+        updated.setTime(entry.getTime());
+        updated.setComment(entry.getComment());
+        if (stored) {
+            updated.setMethod(ZipEntry.STORED);
+            if (replacement == null) {
+                updated.setCrc(entry.getCrc());
+                updated.setSize(entry.getSize());
+            } else {
+                CRC32 crc = new CRC32();
+                crc.update(replacement);
+                updated.setCrc(crc.getValue());
+                updated.setSize(replacement.length);
+            }
+        }
+        result.putNextEntry(updated);
+        if (replacement == null) {
+            try (InputStream original = archive.getInputStream(entry)) {
+                original.transferTo(result);
+            }
+        } else {
+            result.write(replacement);
+        }
+        result.closeEntry();
     }
 }
