@@ -30,6 +30,7 @@ import io.github.tomcatupgrader.stock.Distribution;
 import io.github.tomcatupgrader.stock.StockConfig;
 import io.github.tomcatupgrader.util.FileUtil;
 import io.github.tomcatupgrader.util.Log;
+import io.github.tomcatupgrader.util.StagedFile;
 import io.github.tomcatupgrader.verify.SmokeTester;
 
 /** Command line entry point. Exit codes: 0 ok, 2 finished with open errors, 1 failure, 64 usage error. */
@@ -152,7 +153,14 @@ public final class Main {
     }
 
     private static int finish(Options o, Report report, Path dir) throws IOException {
+        return finish(o, report, dir, null);
+    }
+
+    private static int finish(Options o, Report report, Path dir, StagedFile archive) throws IOException {
         List<Path> files = new ReportWriter(report).write(dir, o.formats);
+        if (archive != null) {
+            archive.publish();
+        }
         Log.info("");
         Log.info("Result: %d open error(s), %d item(s) to review, %d automatic change(s) %s",
                 report.openErrors(), report.toReview(), report.countFixed(), report.dryRun() ? "planned" : "made");
@@ -220,15 +228,49 @@ public final class Main {
         Report report = new Report(o.command, o.dryRun);
         MigrationContext ctx = standaloneContext(o, report, "11.0");
         ArtifactTool tool = new ArtifactTool(ctx);
+        Path dir = archiveReportDir(o);
+        checkArchiveReports(o, dir);
         if (o.command.equals("scan")) {
             tool.scanAndPlan(o.jar);
-        } else {
-            if (o.output == null && !o.dryRun) {
-                throw new IllegalArgumentException("--out is required for convert");
-            }
-            tool.convert(o.jar, o.output);
+            return finish(o, report, dir);
         }
-        return finish(o, report, o.reportDir != null ? o.reportDir : Paths.get("tomcat-upgrade-report"));
+        if (o.output == null && !o.dryRun) {
+            throw new IllegalArgumentException("--out is required for convert");
+        }
+        try (StagedFile output = new StagedFile(o.output)) {
+            tool.stageConversion(o.jar, output);
+            return finish(o, report, dir, output);
+        }
+    }
+
+    private static Path archiveReportDir(Options o) {
+        return o.reportDir != null ? o.reportDir : Paths.get("tomcat-upgrade-report");
+    }
+
+    /** A report path may share an archive's directory, but must never overwrite an input or the requested output. */
+    private static List<Path> checkArchiveReports(Options o, Path dir) throws IOException {
+        if (Files.isDirectory(o.jar)) {
+            return List.of();
+        }
+        List<Path> reports = new ArrayList<>();
+        Path output = o.output == null || o.command.equals("scan") ? null : FileUtil.real(o.output);
+        for (String format : o.formats) {
+            Path report = ReportWriter.path(dir, format);
+            if (report == null) {
+                continue;
+            }
+            FileUtil.requireSeparatePaths(o.jar, report);
+            if (Files.isSymbolicLink(report) && !Files.exists(report)) {
+                throw new IllegalArgumentException("Report " + report + " is a dangling symbolic link");
+            }
+            Path resolved = FileUtil.real(report);
+            if (output != null && (resolved.startsWith(output) || output.startsWith(resolved)
+                    || Files.exists(report) && Files.exists(output) && Files.isSameFile(report, output))) {
+                throw new IllegalArgumentException("Report " + report + " overlaps the archive output " + o.output);
+            }
+            reports.add(report);
+        }
+        return reports;
     }
 
     private static int source(Options o) throws IOException {
@@ -263,8 +305,12 @@ public final class Main {
         if (o.javaHome != null) {
             ctx.targetJava = JavaRuntime.at(o.javaHome);
         }
-        new SpringBootJarTool(ctx).run(o.jar, o.output);
-        return finish(o, report, o.reportDir != null ? o.reportDir : Paths.get("tomcat-upgrade-report"));
+        Path dir = archiveReportDir(o);
+        List<Path> reports = checkArchiveReports(o, dir);
+        try (StagedFile output = new StagedFile(o.output)) {
+            new SpringBootJarTool(ctx).stagePatch(o.jar, output, reports);
+            return finish(o, report, dir, output);
+        }
     }
 
     private static int container(Options o) throws IOException {

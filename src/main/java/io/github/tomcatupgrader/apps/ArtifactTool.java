@@ -3,6 +3,8 @@ package io.github.tomcatupgrader.apps;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
+import java.util.Locale;
 
 import io.github.tomcatupgrader.bytecode.ArchiveScanner;
 import io.github.tomcatupgrader.bytecode.Namespaces;
@@ -12,6 +14,7 @@ import io.github.tomcatupgrader.core.Report;
 import io.github.tomcatupgrader.rules.Rules;
 import io.github.tomcatupgrader.util.FileUtil;
 import io.github.tomcatupgrader.util.Log;
+import io.github.tomcatupgrader.util.StagedFile;
 
 /** The {@code scan} and {@code convert} commands for a single WAR, JAR or exploded application. */
 public final class ArtifactTool {
@@ -28,7 +31,7 @@ public final class ArtifactTool {
         Report.AppSummary s = new Report.AppSummary();
         s.name = FileUtil.fileName(artifact);
         s.path = artifact.toString();
-        s.kind = Files.isDirectory(artifact) ? "dir" : FileUtil.fileName(artifact).endsWith(".jar") ? "jar" : "war";
+        s.kind = Files.isDirectory(artifact) ? "dir" : isJar(artifact) ? "jar" : "war";
         new AppAnalyzer(ctx).analyze(r, s.name, false, s);
         AppAnalyzer.Namespace ns = AppAnalyzer.namespace(r);
         s.action = ns == AppAnalyzer.Namespace.JAVAX || ns == AppAnalyzer.Namespace.MIXED
@@ -47,12 +50,35 @@ public final class ArtifactTool {
         planDescriptors(new AppConverter(ctx), in, FileUtil.fileName(in));
     }
 
+    private static boolean isJar(Path file) {
+        return !Files.isDirectory(file) && FileUtil.fileName(file).toLowerCase(Locale.ROOT).endsWith(".jar");
+    }
+
     private int planDescriptors(AppConverter c, Path in, String label) throws IOException {
-        return FileUtil.fileName(in).endsWith(".jar") ? 0 : c.planDescriptors(in, label, ctx.toJakarta());
+        return isJar(in) ? 0 : c.planDescriptors(in, label, ctx.toJakarta());
     }
 
     /** Converts {@code in} to {@code out}; in a dry run, reports what the conversion would do and writes nothing. */
     public void convert(Path in, Path out) throws IOException {
+        try (StagedFile output = new StagedFile(out)) {
+            stageConversion(in, output);
+            output.publish();
+        }
+    }
+
+    /** The CLI publishes a converted archive after writing its report. Exploded applications use their directory. */
+    public void stageConversion(Path in, StagedFile output) throws IOException {
+        Path out = output.output();
+        boolean directory = Files.isDirectory(in);
+        if (out != null) {
+            FileUtil.requireSeparatePaths(in, out);
+            if (directory) {
+                FileUtil.requireDirectory(out, "Output");
+                FileUtil.requireNoLinksInto(out, List.of(in));
+            } else {
+                output.check();
+            }
+        }
         Report.AppSummary s = scan(in);
         AppConverter c = new AppConverter(ctx);
         if (ctx.options.dryRun) {
@@ -75,17 +101,18 @@ public final class ArtifactTool {
                     .message(s.action + (out != null ? " -> " + out : "")).build());
             return;
         }
+        Path dest = directory ? out : output.stage();
         boolean changed = false;
         if (ctx.toJakarta()) {
-            changed = c.convert(in, out);
-        } else if (Files.isDirectory(in)) {
-            FileUtil.copyTree(in, out);
+            changed = c.convert(in, dest);
+        } else if (directory) {
+            FileUtil.copyTree(in, dest);
         } else {
-            FileUtil.copyFile(in, out);
+            FileUtil.copyFile(in, dest);
         }
         int descriptors = 0;
-        if (!FileUtil.fileName(in).endsWith(".jar")) {
-            descriptors = c.migrateDescriptors(out, FileUtil.fileName(out));
+        if (!isJar(in)) {
+            descriptors = c.migrateDescriptors(dest, FileUtil.fileName(out));
         }
         s.output = out.toString();
         s.action = (changed ? "converted to jakarta" : ctx.toJakarta() ? "copied (nothing to convert)"

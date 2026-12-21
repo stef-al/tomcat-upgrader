@@ -7,6 +7,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 import java.util.function.Predicate;
 
 import io.github.tomcatupgrader.Version;
@@ -17,35 +18,30 @@ import io.github.tomcatupgrader.util.FileUtil;
 /** Writes the migration report as Markdown, JSON and a self-contained HTML page. */
 public final class ReportWriter {
 
+    private static final Map<String, Function<ReportWriter, String>> FORMATS = Map.of(
+            "md", ReportWriter::markdown, "json", ReportWriter::json, "html", ReportWriter::html);
+
     private final Report r;
 
     public ReportWriter(Report r) {
         this.r = r;
     }
 
+    /** The report destination, or null for a format the writer ignores. */
+    public static Path path(Path dir, String format) {
+        return FORMATS.containsKey(format) ? dir.resolve("migration-report." + format) : null;
+    }
+
     public List<Path> write(Path dir, List<String> formats) throws IOException {
         List<Path> out = new ArrayList<>();
         for (String f : formats) {
-            switch (f) {
-                case "md":
-                    out.add(write(dir.resolve("migration-report.md"), markdown()));
-                    break;
-                case "json":
-                    out.add(write(dir.resolve("migration-report.json"), json()));
-                    break;
-                case "html":
-                    out.add(write(dir.resolve("migration-report.html"), html()));
-                    break;
-                default:
-                    break;
+            Path file = path(dir, f);
+            if (file != null) {
+                FileUtil.write(file, FORMATS.get(f).apply(this));
+                out.add(file);
             }
         }
         return out;
-    }
-
-    private static Path write(Path p, String s) throws IOException {
-        FileUtil.write(p, s);
-        return p;
     }
 
     // ------------------------------------------------------------------ grouping

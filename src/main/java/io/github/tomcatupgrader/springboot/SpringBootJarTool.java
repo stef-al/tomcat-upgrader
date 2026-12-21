@@ -9,16 +9,22 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Enumeration;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
+import java.util.Set;
+import java.util.jar.Attributes;
+import java.util.jar.JarFile;
+import java.util.jar.Manifest;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
 
+import io.github.tomcatupgrader.apps.AppConverter;
 import io.github.tomcatupgrader.apps.Libraries;
 import io.github.tomcatupgrader.core.Finding.Severity;
 import io.github.tomcatupgrader.core.MigrationContext;
@@ -28,6 +34,7 @@ import io.github.tomcatupgrader.stock.Distribution;
 import io.github.tomcatupgrader.util.FileUtil;
 import io.github.tomcatupgrader.util.Http;
 import io.github.tomcatupgrader.util.Log;
+import io.github.tomcatupgrader.util.StagedFile;
 
 /**
  * The {@code springboot} command for executable Spring Boot jars/wars. It reports which Tomcat the application embeds
@@ -52,6 +59,9 @@ public final class SpringBootJarTool {
         public String springBoot;
         public String embeddedTomcat;
         public final Map<String, String> embedJars = new LinkedHashMap<>();
+        private final Map<String, TomcatVersion> versions = new LinkedHashMap<>();
+        private final Set<String> indexes = new HashSet<>(List.of("BOOT-INF/classpath.idx", "BOOT-INF/layers.idx",
+                "WEB-INF/classpath.idx", "WEB-INF/layers.idx"));
     }
 
     public Info inspect(Path jar) throws IOException {
@@ -62,6 +72,10 @@ public final class SpringBootJarTool {
                 String n = en.nextElement().getName();
                 Matcher m = EMBED.matcher(n);
                 if (m.matches()) {
+                    if (info.versions.putIfAbsent(m.group(2), TomcatVersion.parse(m.group(3))) != null) {
+                        throw new IOException("Multiple embedded copies of " + m.group(2) + " in " + jar
+                                + ". Rebuild the application with one version of each Tomcat module.");
+                    }
                     info.embedJars.put(n, m.group(2));
                     if (m.group(2).equals("tomcat-embed-core")) {
                         info.embeddedTomcat = m.group(3);
@@ -73,12 +87,17 @@ public final class SpringBootJarTool {
                 }
             }
             ZipEntry mf = z.getEntry("META-INF/MANIFEST.MF");
-            if (info.springBoot == null && mf != null) {
+            if (mf != null) {
                 try (InputStream in = z.getInputStream(mf)) {
-                    Matcher m = Pattern.compile("Spring-Boot-Version: (\\S+)").matcher(new String(in.readAllBytes(),
-                            StandardCharsets.UTF_8));
-                    if (m.find()) {
-                        info.springBoot = m.group(1);
+                    Attributes attributes = new Manifest(in).getMainAttributes();
+                    if (info.springBoot == null) {
+                        info.springBoot = attributes.getValue("Spring-Boot-Version");
+                    }
+                    for (String key : List.of("Spring-Boot-Classpath-Index", "Spring-Boot-Layers-Index")) {
+                        String path = attributes.getValue(key);
+                        if (path != null && !path.isBlank()) {
+                            info.indexes.add(path);
+                        }
                     }
                 }
             }
@@ -88,6 +107,15 @@ public final class SpringBootJarTool {
 
     /** Analyzes and, when possible and requested, patches the embedded Tomcat. */
     public void run(Path jar, Path out) throws IOException {
+        try (StagedFile output = new StagedFile(out)) {
+            stagePatch(jar, output, List.of());
+            output.publish();
+        }
+    }
+
+    /** Prepare the archive separately so a failure writing the CLI report also leaves the old output in place. */
+    public void stagePatch(Path jar, StagedFile output, List<Path> reports) throws IOException {
+        Path out = output.output();
         Info info = inspect(jar);
         String label = FileUtil.fileName(jar);
         ctx.report.meta("Spring Boot", info.springBoot == null ? "not detected" : info.springBoot);
@@ -135,24 +163,50 @@ public final class SpringBootJarTool {
                     + " can be patched to " + target + " (same line). Pass --output to write a patched copy.").build());
             return;
         }
-        if (!dry) {
+        if (out != null) {
             FileUtil.requireSeparatePaths(jar, out);
+            output.check();
         }
+        for (Map.Entry<String, TomcatVersion> module : info.versions.entrySet()) {
+            TomcatVersion version = module.getValue();
+            if (!version.line().equals(target.line()) || version.compareTo(target) > 0) {
+                throw new IOException("Cannot patch " + module.getKey() + " " + version + " to " + target
+                        + ". Choose a newer version on the same Tomcat line for every embedded module.");
+            }
+        }
+        Map<String, String> renames = new LinkedHashMap<>();
         Map<String, byte[]> replacements = new LinkedHashMap<>();
         List<String> renamed = new ArrayList<>();
         for (Map.Entry<String, String> e : info.embedJars.entrySet()) {
-            String newName = e.getKey().replaceAll("-\\d+\\.\\d+\\.\\d+(?:-M\\d+)?\\.jar$", "-" + target + ".jar");
-            if (dry) {
-                // a dry run checks what the patch needs locally and downloads nothing
-                requireAvailable(e.getValue(), target.toString());
-            } else {
-                replacements.put(e.getKey() + "\u0000" + newName, embedJar(e.getValue(), target.toString()));
+            String name = e.getKey();
+            String artifact = e.getValue();
+            String file = artifact + "-" + target + ".jar";
+            int slash = name.lastIndexOf('/') + 1;
+            String newName = name.substring(0, slash) + file;
+            renames.put(name, newName);
+            renamed.add(name.substring(slash) + " -> " + file);
+            // Validate every local input in previews too, before allocating the output or fetching dependencies.
+            if (ctx.options.embedJarsDir != null) {
+                Path local = ctx.options.embedJarsDir.resolve(file);
+                if (!Files.isRegularFile(local)) {
+                    throw new IOException(file + " not found in " + ctx.options.embedJarsDir);
+                }
+                if (out != null) {
+                    FileUtil.requireSeparatePaths(local, out);
+                }
+                for (Path report : reports) {
+                    FileUtil.requireSeparatePaths(local, report);
+                }
+                checkReplacement(local, artifact, target);
+            } else if (ctx.options.offline) {
+                throw new IOException("Offline: pass --embed-jars-dir with " + file);
             }
-            renamed.add(FileUtil.fileName(java.nio.file.Paths.get(e.getKey())) + " -> " + FileUtil.fileName(
-                    java.nio.file.Paths.get(newName)));
         }
         if (!dry) {
-            rewrite(jar, out, replacements, embedded.toString(), target.toString());
+            for (Map.Entry<String, String> e : info.embedJars.entrySet()) {
+                replacements.put(e.getKey(), embedJar(e.getValue(), target.toString()));
+            }
+            rewrite(jar, output.stage(), renames, replacements, info.indexes);
         }
         ctx.add(Rules.APP_SPRING_BOOT.finding(Severity.WARNING).file(label).fixed(true).message("Replaced the embedded "
                 + "Tomcat " + embedded + " with " + target + (out != null ? " in " + out : "") + "; run the "
@@ -160,20 +214,43 @@ public final class SpringBootJarTool {
                 .detail(String.join("\n", renamed)).build());
     }
 
-    /** Fails like {@link #embedJar} when a replacement jar cannot be had, without downloading it. */
-    private void requireAvailable(String artifact, String version) throws IOException {
-        String name = artifact + "-" + version + ".jar";
-        if (ctx.options.embedJarsDir != null) {
-            if (!Files.isRegularFile(ctx.options.embedJarsDir.resolve(name))) {
-                throw new IOException(name + " not found in " + ctx.options.embedJarsDir);
+    /** Official Tomcat jars identify themselves in their manifests. Repackaged jars may carry Maven metadata. */
+    private static void checkReplacement(Path file, String artifact, TomcatVersion target) throws IOException {
+        try (JarFile jar = new JarFile(file.toFile())) {
+            Manifest manifest = jar.getManifest();
+            if (manifest != null) {
+                Attributes attributes = manifest.getMainAttributes();
+                String module = attributes.getValue("Bundle-Name");
+                // Apache publishes tomcat-embed-el under its older Jasper EL bundle name.
+                if ("tomcat-embed-jasper-el".equals(module)) {
+                    module = "tomcat-embed-el";
+                }
+                String version = attributes.getValue("Implementation-Version");
+                boolean wrongModule = module != null && module.startsWith("tomcat-embed-") && !artifact.equals(module);
+                boolean wrongVersion = TomcatVersion.isValid(version) && !target.equals(TomcatVersion.parse(version));
+                if (wrongModule || wrongVersion) {
+                    throw new IOException("Expected " + artifact + " " + target + " in " + file
+                            + " but its manifest identifies " + module + " " + version);
+                }
             }
-        } else if (ctx.options.offline) {
-            throw new IOException("Offline: pass --embed-jars-dir with " + name);
+            ZipEntry pom = jar.getEntry("META-INF/maven/org.apache.tomcat.embed/" + artifact + "/pom.properties");
+            if (pom != null) {
+                Properties metadata = new Properties();
+                try (InputStream in = jar.getInputStream(pom)) {
+                    metadata.load(in);
+                }
+                if (!artifact.equals(metadata.getProperty("artifactId", artifact))
+                        || !target.toString().equals(metadata.getProperty("version", target.toString()))) {
+                    throw new IOException("Expected " + artifact + " " + target + " in " + file
+                            + " but its Maven metadata describes a different release");
+                }
+            }
+        } catch (java.util.zip.ZipException e) {
+            throw new IOException("Invalid replacement jar " + file + ": " + e.getMessage(), e);
         }
     }
 
     private byte[] embedJar(String artifact, String version) throws IOException {
-        requireAvailable(artifact, version);
         String name = artifact + "-" + version + ".jar";
         if (ctx.options.embedJarsDir != null) {
             return Files.readAllBytes(ctx.options.embedJarsDir.resolve(name));
@@ -207,56 +284,30 @@ public final class SpringBootJarTool {
         throw new IOException("No checksum published for " + base + name + "; pass --embed-jars-dir");
     }
 
-    /**
-     * Copies the archive replacing nested jars. Keys of {@code replacements} are "oldName\0newName". Nested jars are
-     * written STORED as Spring Boot's loader requires; classpath.idx and layers.idx are updated.
-     */
-    static void rewrite(Path in, Path out, Map<String, byte[]> replacements, String oldVersion, String newVersion)
-            throws IOException {
-        Map<String, String> renames = new LinkedHashMap<>();
-        Map<String, byte[]> data = new LinkedHashMap<>();
-        for (Map.Entry<String, byte[]> e : replacements.entrySet()) {
-            String[] k = e.getKey().split("\u0000");
-            renames.put(k[0], k[1]);
-            data.put(k[0], e.getValue());
-        }
-        Files.createDirectories(out.toAbsolutePath().getParent());
-        try (ZipFile z = new ZipFile(in.toFile()); OutputStream os = Files.newOutputStream(out);
-                ZipOutputStream zo = new ZipOutputStream(os)) {
-            Enumeration<? extends ZipEntry> en = z.entries();
-            while (en.hasMoreElements()) {
-                ZipEntry e = en.nextElement();
-                String name = e.getName();
-                byte[] bytes;
-                if (data.containsKey(name)) {
-                    bytes = data.get(name);
-                    name = renames.get(name);
-                } else {
-                    try (InputStream is = z.getInputStream(e)) {
-                        bytes = is.readAllBytes();
-                    }
-                    if (name.equals("BOOT-INF/classpath.idx") || name.equals("BOOT-INF/layers.idx")
-                            || name.equals("WEB-INF/classpath.idx") || name.equals("WEB-INF/layers.idx")) {
-                        String s = new String(bytes, StandardCharsets.UTF_8);
-                        for (Map.Entry<String, String> r : renames.entrySet()) {
-                            s = s.replace(r.getKey(), r.getValue());
+    /** Spring Boot loads nested jars directly from the outer archive. They must be STORED, including unchanged ones. */
+    private static void rewrite(Path in, Path out, Map<String, String> renames, Map<String, byte[]> replacements,
+            Set<String> indexes) throws IOException {
+        try (ZipFile archive = new ZipFile(in.toFile()); OutputStream stream = Files.newOutputStream(out);
+                ZipOutputStream result = new ZipOutputStream(stream)) {
+            if (archive.getComment() != null) {
+                result.setComment(archive.getComment());
+            }
+            Enumeration<? extends ZipEntry> entries = archive.entries();
+            while (entries.hasMoreElements()) {
+                ZipEntry entry = entries.nextElement();
+                String name = entry.getName();
+                byte[] replacement = replacements.get(name);
+                if (replacement == null && indexes.contains(name)) {
+                    try (InputStream index = archive.getInputStream(entry)) {
+                        String text = new String(index.readAllBytes(), StandardCharsets.UTF_8);
+                        for (Map.Entry<String, String> rename : renames.entrySet()) {
+                            text = text.replace(rename.getKey(), rename.getValue());
                         }
-                        bytes = s.getBytes(StandardCharsets.UTF_8);
+                        replacement = text.getBytes(StandardCharsets.UTF_8);
                     }
                 }
-                ZipEntry n = new ZipEntry(name);
-                n.setTime(e.getTime());
-                if (e.getMethod() == ZipEntry.STORED || name.endsWith(".jar")) {
-                    n.setMethod(ZipEntry.STORED);
-                    CRC32 crc = new CRC32();
-                    crc.update(bytes);
-                    n.setCrc(crc.getValue());
-                    n.setSize(bytes.length);
-                    n.setCompressedSize(bytes.length);
-                }
-                zo.putNextEntry(n);
-                zo.write(bytes);
-                zo.closeEntry();
+                AppConverter.writeEntry(archive, entry, result, renames.getOrDefault(name, name), replacement,
+                        entry.getMethod() == ZipEntry.STORED || name.endsWith(".jar"));
             }
         }
     }

@@ -87,8 +87,10 @@ class AppConverterTest {
         assertArrayEquals(before, Files.readAllBytes(war));
 
         Path copy = Files.copy(war, temp.resolve("copy.war"));
+        Path sibling = Files.writeString(temp.resolve("copy.war.tmp"), "unrelated");
         MigrationContext migrated = TestSupport.ctx("9.0.85", "11.0.29");
         assertEquals(2, new AppConverter(migrated).migrateDescriptors(copy, "shop.war"));
+        assertEquals("unrelated", Files.readString(sibling));
         assertEquals(TestSupport.rules(migrated), TestSupport.rules(planned));
         assertFalse(java.util.Arrays.equals(before, Files.readAllBytes(copy)), "the migration rewrites the copy");
     }
